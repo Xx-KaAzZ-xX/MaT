@@ -48,7 +48,7 @@ import string
 from mnemonic import Mnemonic
 from collections import OrderedDict
 #from tabulate import tabulate
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import sys
 import plistlib
 from pathlib import Path
@@ -2191,6 +2191,44 @@ def get_linux_logs(mount_path, computer_name):
         print(green(f"[+] {counter} journal entries written to {output_file}"))
     else:
         print(yellow(f"[!] No journal entries found, {output_file} should be empty"))
+
+
+def get_linux_mount_point(mount_path, computer_name):
+    output_file = os.path.join(script_path, result_folder, "linux_mount_points.csv")
+    csv_columns = ['computer_name', 'partition', 'mount_point', 'filesystem_type', 'options']
+    print(yellow("[!] Retrieving fstab mount points ..."))
+    mount_points = []
+
+    try:
+        fstab_file = os.path.join(mount_path, "etc/fstab")
+        if os.path.exists(fstab_file):
+            with open(fstab_file, "r", errors="replace") as file:
+                for line in file:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    fields = line.split()
+                    if len(fields) < 4:
+                        continue
+                    partition, mount_point, filesystem_type, options = fields[0], fields[1], fields[2], fields[3]
+                    mount_points.append({
+                        "computer_name": computer_name,
+                        "partition": partition,
+                        "mount_point": mount_point,
+                        "filesystem_type": filesystem_type,
+                        "options": options
+                    })
+        else:
+            print(red(f"[-] fstab not found at {fstab_file}"))
+
+        with open(output_file, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=csv_columns)
+            writer.writeheader()
+            writer.writerows(mount_points)
+    except Exception as e:
+        print(red(f"Error : {e}"))
+
+    print(green(f"Mount points saved to {output_file}"))
 
 
 def get_linux_crontab(mount_path, computer_name):
@@ -4433,7 +4471,7 @@ def convert_chrome_time(chrome_timestamp):
 def convert_firefox_time(firefox_timestamp):
     """ Convert Unix timestamp in microseconds to human-readable date. """
     #return datetime.utcfromtimestamp(firefox_timestamp / 1000000)
-    return datetime.fromtimestamp(firefox_timestamp / 1000000, UTC)
+    return datetime.fromtimestamp(firefox_timestamp / 1000000, timezone.utc)
 
 def get_windows_browsing_history(mount_path, computer_name):
     output_file = script_path + "/" + result_folder + "/" + "windows_browsing_history.csv"
@@ -4484,12 +4522,15 @@ def get_windows_browsing_history(mount_path, computer_name):
                                 WHERE moz_places.id = moz_historyvisits.place_id
                             """)
                             for url, url_title, visit_time in cursor.fetchall():
-                                visit_date = convert_firefox_time(visit_time)
-                                writer.writerow({
-                                    'computer_name': computer_name, 'source': 'Firefox', 'user': user,
-                                    'link': url, 'url_title': url_title, 'search_date': visit_date
-                                })
-                                counter += 1
+                                try:
+                                    visit_date = convert_firefox_time(visit_time)
+                                    writer.writerow({
+                                        'computer_name': computer_name, 'source': 'Firefox', 'user': user,
+                                        'link': url, 'url_title': url_title, 'search_date': visit_date
+                                    })
+                                    counter += 1
+                                except Exception as row_e:
+                                    print(red(f"Error processing Firefox history row ({url}): {row_e}"))
                             conn.close()
                         except Exception as e:
                             print(red(f"Error processing Firefox history: {e}"))
@@ -4519,6 +4560,24 @@ def get_windows_browsing_history(mount_path, computer_name):
                     if os.path.exists(temp_file):
                         os.remove(temp_file)
                         #print(f"[+] Temporary file {temp_file} has been deleted.")
+
+            # 4. Brave
+            brave_history_path = os.path.join(user_dir, 'AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/History')
+            if os.path.exists(brave_history_path):
+                try:
+                    conn = sqlite3.connect(brave_history_path)
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT urls.url, urls.title, visits.visit_time FROM urls, visits WHERE urls.id = visits.url")
+                    for url, url_title, visit_time in cursor.fetchall():
+                        visit_date = convert_chrome_time(visit_time)
+                        writer.writerow({
+                            'computer_name': computer_name, 'source': 'Brave', 'user': user,
+                            'link': url, 'url_title': url_title, 'search_date': visit_date
+                        })
+                        counter += 1
+                    conn.close()
+                except Exception as e:
+                    print(red(f"Error processing Brave history: {e}"))
     if counter >= 1:
         print(green(f"Browsing history has been written into {output_file}"))
     else:
@@ -4689,6 +4748,48 @@ def get_windows_browsing_data(mount_path, computer_name):
 
                 except Exception as e:
                     print(red(f"[-] Error processing Firefox logins for user {user}: {e}"))
+
+            # 3. Brave logins
+            brave_login_path = os.path.join(user_dir, 'AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Login Data')
+            if os.path.exists(brave_login_path):
+                try:
+                    conn = sqlite3.connect(brave_login_path)
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT origin_url, username_value, password_value, date_created FROM logins")
+                    brave_rows = cursor.fetchall()
+
+                    for row in brave_rows:
+                        url, username, password, date_created = row
+                        saved_date = convert_chrome_time(date_created)
+                        writer.writerow({
+                            'computer_name': computer_name,
+                            'source': 'Brave (logins table)',
+                            'user': user,
+                            'ident': username,
+                            'creds': password,  # The password is encrypted; decryption may require OS-specific methods
+                            'platform': url,
+                            'saved_date': saved_date
+                        })
+                        counter += 1
+                    cursor.execute("SELECT origin_domain, username_value, update_time FROM stats")
+                    brave_rows = cursor.fetchall()
+                    for row in brave_rows:
+                        url, username, update_time = row
+                        saved_date = convert_chrome_time(update_time)
+                        writer.writerow({
+                            'computer_name': computer_name,
+                            'source': 'Brave (stats table)',
+                            'user': "",
+                            'ident': username,
+                            'creds': "",  # The password is encrypted; decryption may require OS-specific methods
+                            'platform': url,
+                            'saved_date': update_time
+                        })
+                        counter += 1
+
+                    conn.close()
+                except Exception as e:
+                    print(red(f"[-] Error processing Brave logins for user {user}: {e}"))
 
     if counter >= 1:
         print(green(f"Browsing data has been written into {output_file}"))
@@ -5318,6 +5419,7 @@ def get_windows_connections(mount_path, computer_name):
     print(yellow("[!] Extracting Windows connections from Hayabusa output..."))
 
     CONNECTION_EIDS = {4624, 21, 22, 24, 25, 39, 4634, 4647}
+    OUTGOING_EIDS = {1025, 1026, 1027}
 
     _re_ip = re.compile(
         r'(?:SrcIP|IpAddress|SourceNetworkAddress|ClientAddress|srcIp|Ip)\s*:\s*'
@@ -5344,7 +5446,7 @@ def get_windows_connections(mount_path, computer_name):
     except Exception:
         pass
 
-    df_conn = df_hay[df_hay["EventID"].isin(CONNECTION_EIDS)].copy()
+    df_conn = df_hay[df_hay["EventID"].isin(CONNECTION_EIDS | OUTGOING_EIDS)].copy()
 
     if df_conn.empty:
         print(yellow("[!] No connection events found in Hayabusa output."))
@@ -5365,20 +5467,22 @@ def get_windows_connections(mount_path, computer_name):
             continue
 
         eid = int(row.get("EventID", 0))
+        connection_way = "INCOMING_CONNECTION" if eid in CONNECTION_EIDS else "OUTGOING_CONNECTION"
         rows.append({
             "computer_name":   computer_name,
             "connection_date": str(row.get("Timestamp", "")),
             "user":            user,
             "src_ip":          src_ip,
             "source_file":     f"hayabusa/{row.get('Channel', '')} EID:{eid}",
+            "connection_way":  connection_way,
         })
 
     if not rows:
         print(yellow("[!] No connections with source IP found in Hayabusa output."))
         return
 
-    df_out = pd.DataFrame(rows, columns=["computer_name", "connection_date", "user", "src_ip", "source_file"])
-    df_out = df_out.drop_duplicates(subset=["computer_name", "connection_date", "user", "src_ip"])
+    df_out = pd.DataFrame(rows, columns=["computer_name", "connection_date", "user", "src_ip", "source_file", "connection_way"])
+    df_out = df_out.drop_duplicates(subset=["computer_name", "connection_date", "user", "src_ip", "connection_way"])
     df_out.to_csv(output_file, index=False)
     print(green(f"[+] {len(df_out)} connection(s) written to {output_file}"))
 
@@ -7728,7 +7832,7 @@ def index_results(platform, tag):
 
     env = dict(os.environ, CASE_TAG=tag, CASE_PATH=case_path)
     try:
-        result = subprocess.run([logstash_bin, "-f", conf_path], env=env)
+        result = subprocess.run([logstash_bin, "--path.settings", "/etc/logstash", "-f", conf_path], env=env)
         if result.returncode == 0:
             print(green(f"[+] Indexing complete (tag={tag})"))
         else:
@@ -8171,7 +8275,7 @@ if image_path:
             image_format = "e01"
             try:
                 for i in range(10):
-                    ewf_mountpoint = "/mnt/ewf" if i == 0 else f"/mnt_ewf_{i}"
+                    ewf_mountpoint = "/mnt/ewf" if i == 0 else f"/mnt/ewf_{i}"
                     if not os.path.ismount(ewf_mountpoint):
                         os.makedirs(ewf_mountpoint, exist_ok=True)
                         break
@@ -8327,6 +8431,7 @@ if len(sys.argv) > 1:
             if image_path:
                 get_inode_table(computer_name, real_image, sub_part, byte_offset, image_format)
             get_network_info(mount_path, computer_name)
+            get_linux_mount_point(mount_path, computer_name)
             get_users_and_groups(mount_path, computer_name)
             list_installed_apps(mount_path, computer_name)
             list_connections(mount_path, computer_name)
@@ -8348,29 +8453,29 @@ if len(sys.argv) > 1:
             computer_name = get_windows_machine_name(mount_path)
             if image_path:
                 get_mft(computer_name, image_path, byte_offset)
-            get_windows_info(mount_path, computer_name)
-            get_windows_network_info(mount_path, computer_name)
-            get_windows_users(mount_path, computer_name)
-            get_windows_groups(mount_path, computer_name)
-            get_startup_services(mount_path, computer_name)
-            get_windows_firewall_rules(mount_path, computer_name)
-            get_windows_installed_roles(mount_path, computer_name)
-            get_windows_installed_programs(mount_path, computer_name)
-            get_windows_executed_programs(mount_path, computer_name)
-            get_windows_scheduled_tasks(mount_path, computer_name)
-            get_windows_full_registry(mount_path, computer_name)
-            get_windows_credentials(mount_path, computer_name)
-            get_windows_RCT(mount_path, computer_name)
-            get_windows_rct_connections(mount_path, computer_name)
+            #get_windows_info(mount_path, computer_name)
+            #get_windows_network_info(mount_path, computer_name)
+            #get_windows_users(mount_path, computer_name)
+            #get_windows_groups(mount_path, computer_name)
+            #get_startup_services(mount_path, computer_name)
+            #get_windows_firewall_rules(mount_path, computer_name)
+            #get_windows_installed_roles(mount_path, computer_name)
+            #get_windows_installed_programs(mount_path, computer_name)
+            #get_windows_executed_programs(mount_path, computer_name)
+            #get_windows_scheduled_tasks(mount_path, computer_name)
+            #get_windows_full_registry(mount_path, computer_name)
+            #get_windows_credentials(mount_path, computer_name)
+            #get_windows_RCT(mount_path, computer_name)
+            #get_windows_rct_connections(mount_path, computer_name)
             get_windows_browsing_history(mount_path, computer_name)
             get_windows_browsing_data(mount_path, computer_name)
-            get_windows_browsing_hindsight(computer_name, mount_path)
-            hayabusa_evtx(mount_path, computer_name)
-            get_windows_connections(mount_path, computer_name)
-            get_files_of_interest(mount_path, computer_name, threads_number, platform)
-            find_potential_db_leaks(computer_name, mount_path)
-            get_instant_messaging(computer_name, mount_path)
-            get_windows_docker(mount_path, computer_name)
+            #get_windows_browsing_hindsight(computer_name, mount_path)
+            #hayabusa_evtx(mount_path, computer_name)
+            #get_windows_connections(mount_path, computer_name)
+            #get_files_of_interest(mount_path, computer_name, threads_number, platform)
+            #find_potential_db_leaks(computer_name, mount_path)
+            #get_instant_messaging(computer_name, mount_path)
+            #get_windows_docker(mount_path, computer_name)
             get_ia_apps(mount_path, computer_name)
         elif platform == "macOS":
             mac_root = os.path.join(mount_path, 'root')
