@@ -62,6 +62,8 @@ import csv
 import shutil
 import glob
 import sqlite3
+import base64
+from Crypto.Cipher import AES
 #from crontab import CronSlices
 # for full dump of registry key
 from regipy.registry import RegistryHive
@@ -198,7 +200,25 @@ def get_system_info(mount_path):
                         if "Updated" in line:
                             date_str = line[:15].strip()
                             last_update = datetime.strptime(date_str, "%b %d %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
-        
+
+            if not last_update:
+                # Fedora (and RHEL/AlmaLinux 8+) use DNF exclusively and never
+                # write var/log/yum.log at all — fall back to dnf.rpm.log,
+                # which keeps the same "%b %d %H:%M:%S ACTION package" format
+                # for compatibility with older yum-log parsers.
+                dnf_log_files = sorted(glob.glob(os.path.join(mount_path, "var/log/dnf.rpm.log*")))
+                for dnf_log_file in dnf_log_files:
+                    opener = gzip.open if dnf_log_file.endswith(".gz") else open
+                    mode = 'rt' if dnf_log_file.endswith(".gz") else 'r'
+                    with opener(dnf_log_file, mode, encoding='utf-8') as log_file:
+                        for line in log_file:
+                            if "INSTALLED" in line or "UPDATED" in line:
+                                date_str = line[:15].strip()
+                                try:
+                                    last_update = datetime.strptime(date_str, "%b %d %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
+                                except ValueError:
+                                    continue
+
         # Output results to CSV
         with open(output_file, mode='w', newline='', encoding='utf-8') as csvfile:
             fieldnames = ['computer_name', 'distro', 'distro_version', 'installation_date', 'ntp_server', 'dns_server', 'last_update', 'last_event']
@@ -685,7 +705,7 @@ def list_connections(mount_path, computer_name):
                             src_ip = parts[-1]  # IP source
                             counter += 1
                             writer.writerow({'computer_name': computer_name, 'connection_date': connection_date, 'user': user, 'src_ip': src_ip, 'source_file': source_file})
-        elif os.path.isdir(journal_dir):
+        if os.path.isdir(journal_dir):
             source_file = "journal_dir"
             #grep_cmd = f"journalctl -D {journal_dir} | grep 'Accepted'"
             #journalctl_cmd = ["journalctl", "-D", journal_dir, "--grep=Accepted", "--no-pager", "--output=short"]
@@ -810,13 +830,22 @@ def list_installed_apps(mount_path, computer_name):
 
                 if result:
                     for line in result.splitlines():
-                        #print(line)
-                        parts = line.split()
-                        if len(parts) > 4:
-                            install_date = " ".join(parts[1:6])
-                            package_name = parts[7]
+                        # %{installtime:date}'s field count depends on locale/rpm
+                        # version (AM/PM and timezone may or may not be present),
+                        # so fixed positional indices (parts[1:6]/parts[7]) break
+                        # on some systems — the package token itself never
+                        # contains whitespace, so it's reliably the last field;
+                        # everything before it is the date, whatever its shape.
+                        try:
+                            parts = line.split()
+                            if len(parts) < 2:
+                                continue
+                            package_name = parts[-1]
+                            install_date = " ".join(parts[:-1])
                             writer.writerow({'computer_name' : computer_name, 'package_name': package_name, 'install_date': install_date})
                             counter += 1
+                        except Exception as e:
+                            print(red(f"[-] Error parsing rpm package line ({line!r}): {e}"))
                 else:
                     print(yellow("[!] No RPM packages found, checking yum logs."))
 
@@ -848,6 +877,35 @@ def list_installed_apps(mount_path, computer_name):
                                             counter += 1
                     else:
                         print("No yum logs found.")
+
+                    if counter == 0:
+                        # Fedora (and RHEL/AlmaLinux 8+) use DNF exclusively and
+                        # never write var/log/yum.log at all — fall back to
+                        # dnf.rpm.log, same "%b %d %H:%M:%S ACTION package" format
+                        # but with upper-case action keywords.
+                        print(yellow("[!] No yum logs found, checking dnf logs."))
+                        dnf_log_path = os.path.join(mount_path, "var/log/dnf.rpm.log*")
+                        dnf_log_files = glob.glob(dnf_log_path)
+
+                        if dnf_log_files:
+                            for log_file in dnf_log_files:
+                                if log_file.endswith(".gz"):
+                                    with gzip.open(log_file, 'rt', encoding='utf-8') as f:
+                                        result_logs = f.read()
+                                else:
+                                    with open(log_file, 'r', encoding='utf-8') as f:
+                                        result_logs = f.read()
+                                for line in result_logs.splitlines():
+                                    if "INSTALLED" in line or "UPDATED" in line:
+                                        parts = line.split()
+                                        if len(parts) < 4:
+                                            continue
+                                        install_date = " ".join(parts[:3])
+                                        package_name = parts[-1]
+                                        writer.writerow({'computer_name' : computer_name, 'package_name': package_name, 'install_date': install_date})
+                                        counter += 1
+                        else:
+                            print("No dnf logs found.")
             if counter >= 1:
                 print(green(f"Linux installed apps informations have been written into {output_file}"))
             else:
@@ -1685,7 +1743,7 @@ def get_browsing_data(computer_name, mount_path):
                     # trouver le dossier racine "firefox"
                     firefox_root = firefox_login_path.split("firefox")[0] + "firefox"
                     print(firefox_root)
-                    decrypt_script = os.path.join(os.path.dirname(__file__), "firefox_decrypt.py")
+                    decrypt_script = os.path.join(os.path.dirname(__file__), "modules", "firefox_decrypt.py")
                     if os.path.exists(decrypt_script):
                         try:
                             # 1. Lister les profils
@@ -1936,7 +1994,7 @@ def get_linux_browsing_data(mount_path, computer_name):
                                 # trouver le dossier racine "firefox"
                                 firefox_root = firefox_login_path.split("firefox")[0] + "firefox"
                                 #print(firefox_root)
-                                decrypt_script = os.path.join(os.path.dirname(__file__), "firefox_decrypt.py")
+                                decrypt_script = os.path.join(os.path.dirname(__file__), "modules", "firefox_decrypt.py")
 
                                 try:
                                     # 1. Lister les profils
@@ -4584,11 +4642,80 @@ def get_windows_browsing_history(mount_path, computer_name):
         print(yellow(f"Browsing history {output_file} should be empty"))
 
 
-def get_windows_browsing_data(mount_path, computer_name):
+def run_chromium_blob_decrypt(local_state_path, login_data_path, masterkey_file,
+                               system_hive=None, security_hive=None, system_mk_dir=None, cng_dir=None):
+    """
+    Shells out to chromium_blob_decrypt.py (external script kept alongside
+    MaT.py, not ported inline — it covers the full DPAPI/"v10"/App-Bound-
+    Encryption "v20" (+ CNG key, Chrome 127+) decryption chain for Chromium
+    credentials, which is too involved to re-host here) to decrypt a Login
+    Data database's saved logins against an already-decrypted masterkey file.
+    Only -t/-l/-m are required; the SYSTEM/SECURITY hives, SystemMasterkey
+    directory and CNG directory are only needed for App-Bound-Encryption
+    ("v20") blobs and are passed whenever they exist on the mounted image,
+    best-effort — plain DPAPI/"v10" decryption still works without them.
+    Returns a list of {'id', 'version', 'url', 'username', 'password'} dicts
+    parsed from the script's stdout ('password' is the string "None" when
+    that particular entry couldn't be decrypted), or [] on any failure
+    (non-fatal — printed as a warning, not raised).
+    """
+    decrypt_script = os.path.join(os.path.dirname(__file__), "modules", "chromium_blob_decrypt.py")
+    if not os.path.exists(decrypt_script):
+        print(red("[-] chromium_blob_decrypt.py not found in modules/ — skipping DPAPI Chromium decryption."))
+        return []
+
+    cmd = ["python3", decrypt_script, "-t", local_state_path, "-l", login_data_path, "-m", masterkey_file]
+    if system_hive and os.path.exists(system_hive):
+        cmd += ["-e", system_hive]
+    if security_hive and os.path.exists(security_hive):
+        cmd += ["-u", security_hive]
+    if system_mk_dir and os.path.isdir(system_mk_dir):
+        cmd += ["-y", system_mk_dir]
+    if cng_dir and os.path.isdir(cng_dir):
+        cmd += ["--cng", cng_dir]
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except Exception as e:
+        print(red(f"[-] Error running chromium_blob_decrypt.py: {e}"))
+        return []
+
+    entries = []
+    current = {}
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("ID:"):
+            current = {'id': line.split("ID:", 1)[1].strip()}
+        elif line.startswith("Version:"):
+            current['version'] = line.split("Version:", 1)[1].strip()
+        elif line.startswith("URL:"):
+            current['url'] = line.split("URL:", 1)[1].strip()
+        elif line.startswith("Username:"):
+            current['username'] = line.split("Username:", 1)[1].strip()
+        elif line.startswith("Password:"):
+            current['password'] = line.split("Password:", 1)[1].strip()
+            entries.append(current)
+            current = {}
+
+    if not entries:
+        print(yellow(f"[!] chromium_blob_decrypt.py returned no decrypted entries: {result.stderr.strip() or result.stdout.strip()}"))
+    return entries
+
+
+def get_windows_browsing_data(mount_path, computer_name, dpapi_masterkey_file=None):
     output_file = script_path + "/" + result_folder + "/" + "windows_browsing_data.csv"
     csv_columns = ['computer_name', 'source', 'user', 'ident', 'creds', 'platform', 'saved_date', 'source_file', 'profile']
     print(yellow("[!] Retrieving browsing data (saved logins)"))
-    
+    dpapi_masterkey_file = dpapi_masterkey_file if dpapi_masterkey_file and os.path.exists(dpapi_masterkey_file) else None
+    if dpapi_masterkey_file:
+        print(yellow(f"[!] DPAPI masterkey file loaded ({dpapi_masterkey_file}) — will attempt to decrypt Chromium credentials"))
+        system_hive = os.path.join(mount_path, 'Windows/System32/config/SYSTEM')
+        security_hive = os.path.join(mount_path, 'Windows/System32/config/SECURITY')
+        system_mk_dir = os.path.join(mount_path, 'Windows/System32/Microsoft/Protect/S-1-5-18/User')
+        cng_dir = os.path.join(mount_path, 'ProgramData/Microsoft/Crypto/SystemKeys')
+    else:
+        system_hive = security_hive = system_mk_dir = cng_dir = None
+
     with open(output_file, mode='w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=csv_columns)
         writer.writeheader()
@@ -4602,14 +4729,26 @@ def get_windows_browsing_data(mount_path, computer_name):
             chrome_login_path = os.path.join(user_dir, 'AppData/Local/Google/Chrome/User Data/Default/Login Data')
             if os.path.exists(chrome_login_path):
                 try:
+                    chrome_decrypted_by_id = {}
+                    if dpapi_masterkey_file:
+                        chrome_local_state = os.path.join(user_dir, 'AppData/Local/Google/Chrome/User Data/Local State')
+                        if os.path.exists(chrome_local_state):
+                            chrome_entries = run_chromium_blob_decrypt(
+                                chrome_local_state, chrome_login_path, dpapi_masterkey_file,
+                                system_hive, security_hive, system_mk_dir, cng_dir
+                            )
+                            chrome_decrypted_by_id = {e.get('id'): e.get('password') for e in chrome_entries}
                     conn = sqlite3.connect(chrome_login_path)
                     cursor = conn.cursor()
-                    cursor.execute("SELECT origin_url, username_value, password_value, date_created FROM logins")
+                    cursor.execute("SELECT id, origin_url, username_value, password_value, date_created FROM logins")
                     chrome_rows = cursor.fetchall()
 
                     for row in chrome_rows:
-                        url, username, password, date_created = row
+                        login_id, url, username, password, date_created = row
                         saved_date = convert_chrome_time(date_created)
+                        decrypted = chrome_decrypted_by_id.get(str(login_id))
+                        if decrypted and decrypted != "None":
+                            password = decrypted
                         writer.writerow({
                             'computer_name': computer_name,
                             'source': 'Chrome (logins table)',
@@ -4653,7 +4792,7 @@ def get_windows_browsing_data(mount_path, computer_name):
                             print(yellow("[!] Trying to decrypt Firefox credentials"))
                             # trouver le dossier racine "firefox"
                             #print(firefox_root)
-                            decrypt_script = os.path.join(os.path.dirname(__file__), "firefox_decrypt.py")
+                            decrypt_script = os.path.join(os.path.dirname(__file__), "modules", "firefox_decrypt.py")
 
                             try:
                                 # 1. Lister les profils
@@ -4753,14 +4892,26 @@ def get_windows_browsing_data(mount_path, computer_name):
             brave_login_path = os.path.join(user_dir, 'AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Login Data')
             if os.path.exists(brave_login_path):
                 try:
+                    brave_decrypted_by_id = {}
+                    if dpapi_masterkey_file:
+                        brave_local_state = os.path.join(user_dir, 'AppData/Local/BraveSoftware/Brave-Browser/User Data/Local State')
+                        if os.path.exists(brave_local_state):
+                            brave_entries = run_chromium_blob_decrypt(
+                                brave_local_state, brave_login_path, dpapi_masterkey_file,
+                                system_hive, security_hive, system_mk_dir, cng_dir
+                            )
+                            brave_decrypted_by_id = {e.get('id'): e.get('password') for e in brave_entries}
                     conn = sqlite3.connect(brave_login_path)
                     cursor = conn.cursor()
-                    cursor.execute("SELECT origin_url, username_value, password_value, date_created FROM logins")
+                    cursor.execute("SELECT id, origin_url, username_value, password_value, date_created FROM logins")
                     brave_rows = cursor.fetchall()
 
                     for row in brave_rows:
-                        url, username, password, date_created = row
+                        login_id, url, username, password, date_created = row
                         saved_date = convert_chrome_time(date_created)
+                        decrypted = brave_decrypted_by_id.get(str(login_id))
+                        if decrypted and decrypted != "None":
+                            password = decrypted
                         writer.writerow({
                             'computer_name': computer_name,
                             'source': 'Brave (logins table)',
@@ -4790,6 +4941,60 @@ def get_windows_browsing_data(mount_path, computer_name):
                     conn.close()
                 except Exception as e:
                     print(red(f"[-] Error processing Brave logins for user {user}: {e}"))
+
+            # 4. Microsoft Edge logins
+            edge_login_path = os.path.join(user_dir, 'AppData/Local/Microsoft/Edge/User Data/Default/Login Data')
+            if os.path.exists(edge_login_path):
+                try:
+                    edge_decrypted_by_id = {}
+                    if dpapi_masterkey_file:
+                        edge_local_state = os.path.join(user_dir, 'AppData/Local/Microsoft/Edge/User Data/Local State')
+                        if os.path.exists(edge_local_state):
+                            edge_entries = run_chromium_blob_decrypt(
+                                edge_local_state, edge_login_path, dpapi_masterkey_file,
+                                system_hive, security_hive, system_mk_dir, cng_dir
+                            )
+                            edge_decrypted_by_id = {e.get('id'): e.get('password') for e in edge_entries}
+                    conn = sqlite3.connect(edge_login_path)
+                    cursor = conn.cursor()
+                    cursor.execute("SELECT id, origin_url, username_value, password_value, date_created FROM logins")
+                    edge_rows = cursor.fetchall()
+
+                    for row in edge_rows:
+                        login_id, url, username, password, date_created = row
+                        saved_date = convert_chrome_time(date_created)
+                        decrypted = edge_decrypted_by_id.get(str(login_id))
+                        if decrypted and decrypted != "None":
+                            password = decrypted
+                        writer.writerow({
+                            'computer_name': computer_name,
+                            'source': 'Edge (logins table)',
+                            'user': user,
+                            'ident': username,
+                            'creds': password,  # The password is encrypted; decryption may require OS-specific methods
+                            'platform': url,
+                            'saved_date': saved_date
+                        })
+                        counter += 1
+                    cursor.execute("SELECT origin_domain, username_value, update_time FROM stats")
+                    edge_rows = cursor.fetchall()
+                    for row in edge_rows:
+                        url, username, update_time = row
+                        saved_date = convert_chrome_time(update_time)
+                        writer.writerow({
+                            'computer_name': computer_name,
+                            'source': 'Edge (stats table)',
+                            'user': "",
+                            'ident': username,
+                            'creds': "",  # The password is encrypted; decryption may require OS-specific methods
+                            'platform': url,
+                            'saved_date': update_time
+                        })
+                        counter += 1
+
+                    conn.close()
+                except Exception as e:
+                    print(red(f"[-] Error processing Edge logins for user {user}: {e}"))
 
     if counter >= 1:
         print(green(f"Browsing data has been written into {output_file}"))
@@ -4906,7 +5111,7 @@ def hayabusa_evtx(mount_path, computer_name):
             #json_output_file = script_path + "/" + result_folder + "/" + "hayabusa_output.jsonl"
             print("[+] Launching Hayabusa...")
             command = f"{hayabusa_path} dfir-timeline -d {mount_path}/Windows/System32/winevt/Logs -o {output_file} -C -w -s -T"
-            #command = f"{hayabusa_path} json-timeline -C -N -a -w -d {mount_path}/Windows/System32/winevt/Logs/ -L -o {json_output_file}"
+            #command = f"{hayabusa_path} dfir-timeline -d {mount_path}/Windows/System32/winevt/Logs -o {json_output_file} -C -w -s -T"
             os.system(command)
             df = pd.read_csv(output_file)
             df['Computer'] = computer_name
@@ -6236,9 +6441,34 @@ def is_valid_ed25519_point(raw32: bytes) -> bool:
         return False
     return True
 
+def _looks_like_random_base58(s, max_run=5, min_distinct=10):
+    """
+    Reject degenerate strings (long runs of the same character, or very few
+    distinct characters overall) before doing any curve math. A Solana
+    address/signature has no checksum, so curve validation alone lets
+    through ~50% of arbitrary 32/64-byte blobs — in practice most of those
+    false positives come from non-crypto binary/XML noise (padding, icon
+    resources, GUIDs...) that happens to be long runs of a base58-valid
+    character (e.g. "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACamJX"), which a
+    genuine random 32/64-byte key encoded in base58 essentially never is.
+    """
+    if not s:
+        return False
+    run = 1
+    for i in range(1, len(s)):
+        if s[i] == s[i - 1]:
+            run += 1
+            if run > max_run:
+                return False
+        else:
+            run = 1
+    return len(set(s)) >= min_distinct
+
 def validate_solana_address(address):
     """Solana address = raw base58-encoded Ed25519 public key (32 bytes, no checksum)."""
     try:
+        if not _looks_like_random_base58(address):
+            return False
         decoded = base58.b58decode(address)
         return is_valid_ed25519_point(decoded)
     except Exception:
@@ -6252,6 +6482,8 @@ def validate_solana_txid(signature):
     real Ed25519 verifier does before even looking at the signed message.
     """
     try:
+        if not _looks_like_random_base58(signature):
+            return False
         decoded = base58.b58decode(signature)
         if len(decoded) != 64:
             return False
@@ -6478,7 +6710,7 @@ def crypto_search(computer_name, mount_path, threads_number):
         print(f"Error deduplicating CSV: {e}")
 
 
-def get_instant_messaging(computer_name, mount_path):
+def get_instant_messaging(computer_name, mount_path, dpapi_masterkey_file=None):
     print(yellow(f"[!] Looking now for Instant Messaging elements"))
     output_file = os.path.join(script_path, result_folder, "instant_messaging.csv")
     csv_columns = ['computer_name', 'im_app', 'im_account', 'im_password', 'file_path']
@@ -6487,6 +6719,9 @@ def get_instant_messaging(computer_name, mount_path):
         writer = csv.DictWriter(f, fieldnames=csv_columns)
         writer.writeheader()
         counter = 0
+        _telegram_dumped = set()
+        _discord_dumped = set()
+        _signal_dumped = set()
 
         for root, dirs, files in os.walk(mount_path):
             # ---- qTox ----
@@ -6641,8 +6876,33 @@ except BaseException as tdesktop_error:
                         'file_path': tdata_path
                     })
                     counter += 1
+                # --- Telegram dump via telegram_retrieve.py ---
+                if not automate:
+                    tdata_path_for_dump = os.path.join(root, "tdata")
+                    if tdata_path_for_dump not in _telegram_dumped:
+                        _telegram_dumped.add(tdata_path_for_dump)
+                        dump_tg = input(f"[?] Telegram tdata found in {tdata_path_for_dump}. Dump messages & contacts via telegram_retrieve.py? (yes/no): ").strip().lower()
+                        if dump_tg == "yes":
+                            tg_script = os.path.join(os.path.dirname(__file__), "modules", "telegram_retrieve.py")
+                            telegram_out = os.path.join(script_path, result_folder, "telegram_dump")
+                            os.makedirs(telegram_out, exist_ok=True)
+                            if os.path.exists(tg_script):
+                                try:
+                                    tg_result = subprocess.run([
+                                        sys.executable, tg_script, tdata_path_for_dump,
+                                        "--dump-messages", "--attachments",
+                                        "--output", telegram_out
+                                    ])
+                                    if tg_result.returncode != 0:
+                                        print(red(f"[-] telegram_retrieve.py exited with code {tg_result.returncode}"))
+                                    else:
+                                        print(green(f"[+] Telegram dump saved to {telegram_out}"))
+                                except Exception as tg_e:
+                                    print(red(f"[-] Error running telegram_retrieve.py: {tg_e}"))
+                            else:
+                                print(red("[-] modules/telegram_retrieve.py not found — skipping Telegram dump."))
             # ---- Discord ----
-            if "Discord" in dirs:
+            if "Discord" in dirs and not ("appdata" in root.lower() and "roaming" not in root.lower()):
                 try:
                     discord_path = os.path.join(root, "Discord")
                     writer.writerow({
@@ -6655,8 +6915,32 @@ except BaseException as tdesktop_error:
                     counter += 1
                 except Exception as e:
                     print(red(f"Error retrieving Discord information : {e}"))
+                if dpapi_masterkey_file and not automate:
+                    _discord_path = os.path.join(root, "Discord")
+                    if _discord_path not in _discord_dumped:
+                        _discord_dumped.add(_discord_path)
+                        dump_discord = input(f"[?] Discord found in {_discord_path}. Dump messages & attachments via discord_decrypt.py? (yes/no): ").strip().lower()
+                        if dump_discord == "yes":
+                            discord_script = os.path.join(os.path.dirname(__file__), "modules", "discord_decrypt.py")
+                            discord_out = os.path.join(script_path, result_folder, "discord_dump")
+                            os.makedirs(discord_out, exist_ok=True)
+                            if os.path.exists(discord_script):
+                                try:
+                                    dc_result = subprocess.run(
+                                        ["python3", discord_script, "--discord-dir", _discord_path,
+                                         "--masterkey-file", dpapi_masterkey_file,
+                                         "--dump-messages", "--attachments", "--output", discord_out]
+                                    )
+                                    if dc_result.returncode != 0:
+                                        print(red(f"[-] discord_decrypt.py exited with code {dc_result.returncode}"))
+                                    else:
+                                        print(green(f"[+] Discord dump saved to {discord_out}"))
+                                except Exception as dc_e:
+                                    print(red(f"[-] Error running discord_decrypt.py: {dc_e}"))
+                            else:
+                                print(red("[-] modules/discord_decrypt.py not found — skipping Discord dump."))
 
-            if "discord" in dirs:
+            if "discord" in dirs and not ("appdata" in root.lower() and "roaming" not in root.lower()):
                 user_id = ""
                 email = ""
                 username = ""
@@ -6682,6 +6966,30 @@ except BaseException as tdesktop_error:
 
                 except Exception as e:
                     print(red(f"Error retrieving Discord information : {e}"))
+                if dpapi_masterkey_file and not automate:
+                    _discord_lc_path = os.path.join(root, "discord")
+                    if _discord_lc_path not in _discord_dumped:
+                        _discord_dumped.add(_discord_lc_path)
+                        dump_discord_lc = input(f"[?] Discord found in {_discord_lc_path}. Dump messages & attachments via discord_decrypt.py? (yes/no): ").strip().lower()
+                        if dump_discord_lc == "yes":
+                            discord_script = os.path.join(os.path.dirname(__file__), "modules", "discord_decrypt.py")
+                            discord_out = os.path.join(script_path, result_folder, "discord_dump")
+                            os.makedirs(discord_out, exist_ok=True)
+                            if os.path.exists(discord_script):
+                                try:
+                                    dc_result = subprocess.run(
+                                        ["python3", discord_script, "--discord-dir", _discord_lc_path,
+                                         "--masterkey-file", dpapi_masterkey_file,
+                                         "--dump-messages", "--attachments", "--output", discord_out]
+                                    )
+                                    if dc_result.returncode != 0:
+                                        print(red(f"[-] discord_decrypt.py exited with code {dc_result.returncode}"))
+                                    else:
+                                        print(green(f"[+] Discord dump saved to {discord_out}"))
+                                except Exception as dc_e:
+                                    print(red(f"[-] Error running discord_decrypt.py: {dc_e}"))
+                            else:
+                                print(red("[-] modules/discord_decrypt.py not found — skipping Discord dump."))
             # ---- Psi+ ----
             if "psi+" in dirs or "psi-plus" in dirs or ".psi" in dirs or "psi" in dirs:
                 try:
@@ -6767,6 +7075,30 @@ except BaseException as tdesktop_error:
                             counter += 1
                     except Exception as e:
                         print(red(f"[-] Error parsing {config_file}: {e}"))
+                if dpapi_masterkey_file and not automate:
+                    signal_dir = os.path.join(root, "Signal")
+                    if signal_dir not in _signal_dumped:
+                        _signal_dumped.add(signal_dir)
+                        dump_signal = input(f"[?] Signal found in {signal_dir}. Dump messages & attachments via signal_decrypt.py? (yes/no): ").strip().lower()
+                        if dump_signal == "yes":
+                            signal_script = os.path.join(os.path.dirname(__file__), "modules", "signal_decrypt.py")
+                            signal_out = os.path.join(script_path, result_folder, "signal_dump")
+                            os.makedirs(signal_out, exist_ok=True)
+                            if os.path.exists(signal_script):
+                                try:
+                                    sig_result = subprocess.run(
+                                        ["python3", signal_script, "--signal-dir", signal_dir,
+                                         "--masterkey-file", dpapi_masterkey_file,
+                                         "--dump-messages", "--attachments", "--output", signal_out]
+                                    )
+                                    if sig_result.returncode != 0:
+                                        print(red(f"[-] signal_decrypt.py exited with code {sig_result.returncode}"))
+                                    else:
+                                        print(green(f"[+] Signal dump saved to {signal_out}"))
+                                except Exception as sig_e:
+                                    print(red(f"[-] Error running signal_decrypt.py: {sig_e}"))
+                            else:
+                                print(red("[-] modules/signal_decrypt.py not found — skipping Signal dump."))
             
     if counter >= 1:        
         print(green(f"[+] Instant Messaging data have been written to {output_file} ({counter} rows)"))
@@ -7284,7 +7616,7 @@ def get_mac_browsing_data(mac_root, computer_name):
                 continue
             try:
                 firefox_root = ff_profiles_dir.split("Profiles")[0]
-                decrypt_script = os.path.join(os.path.dirname(__file__), "firefox_decrypt.py")
+                decrypt_script = os.path.join(os.path.dirname(__file__), "modules", "firefox_decrypt.py")
 
                 for profile in os.listdir(ff_profiles_dir):
                     login_path = os.path.join(ff_profiles_dir, profile, "logins.json")
@@ -7684,11 +8016,14 @@ def auto_select_partition(partitions, real_image):
     Hybrid auto-selection of the OS partition:
     1. Exclude EFI, swap, extended, BIOS boot partitions by type ID
     2. Exclude partitions smaller than 2 GiB (boot, recovery)
-    3. Warn on LVM (requires manual vgscan/vgchange)
+    3. Set aside LVM physical volumes (handled separately by mount_lvm_partition)
     4. Probe remaining candidates by temporarily mounting them read-only
        and checking for Linux/Windows OS indicators
-    5. Fall back to the largest candidate if no indicators found
-    Returns the 1-based partition number, or None on failure.
+    5. Fall back to the largest candidate if no indicators found, or to the
+       largest LVM physical volume if no plain candidate exists at all
+    Returns the 1-based partition number, or None on failure. The caller is
+    responsible for checking the chosen partition's type ID and routing it to
+    mount_lvm_partition() when it is an LVM physical volume ('8e'/'fd').
     """
     SKIP_TYPE_IDS = {'5', 'f', 'ee', 'ef', '82', 'ab', 'de', 'fb', 'fc'}
     SKIP_KEYWORDS = ['extended', 'efi system', 'bios boot', 'swap', 'linux swap',
@@ -7721,7 +8056,7 @@ def auto_select_partition(partitions, real_image):
         type_desc = ' '.join(cols[s + 5:]).lower() if len(cols) > s + 5 else ''
 
         if type_id in LVM_TYPE_IDS:
-            lvm_detected.append((i, line.strip()))
+            lvm_detected.append((i, sectors, line.strip()))
             continue
 
         if type_id in SKIP_TYPE_IDS:
@@ -7734,11 +8069,16 @@ def auto_select_partition(partitions, real_image):
         candidates.append((i, sectors, line.strip()))
 
     if lvm_detected:
-        print(yellow("[!] LVM partition(s) detected — requires manual vgscan/vgchange before mounting:"))
-        for num, l in lvm_detected:
+        print(yellow("[!] LVM physical volume(s) detected:"))
+        for num, _, l in lvm_detected:
             print(f"    Partition {num}: {l}")
 
     if not candidates:
+        if lvm_detected:
+            lvm_detected.sort(key=lambda x: x[1], reverse=True)
+            best_i, _, best_line = lvm_detected[0]
+            print(yellow(f"[!] No plain OS partition candidate — using largest LVM physical volume ({best_i}): {best_line}"))
+            return best_i
         print(red("[-] No valid OS partition candidates found after filtering."))
         return None
 
@@ -7800,6 +8140,335 @@ def auto_select_partition(partitions, real_image):
     best_i, _, best_line = candidates[0]
     print(yellow(f"[!] No OS indicators found via probe. Falling back to largest partition ({best_i}): {best_line}"))
     return best_i
+
+
+def mount_lvm_partition(real_image, byte_offset, sectors, mount_path):
+    """
+    Mounts an LVM physical volume found inside `real_image` at `byte_offset`:
+    1. Maps just that partition to its own loop device (losetup -o/--sizelimit),
+       since LVM tools need a real block device, not an offset-mount.
+    2. Rescans LVM metadata and activates the volume group(s) found on it.
+    3. Probes each resulting logical volume (same technique as
+       auto_select_partition) to find the one holding the root filesystem,
+       mounts it at `mount_path`.
+    4. Best-effort mounts any other LV in the same VG whose name matches a
+       common mountpoint (var, home, usr, opt, tmp) onto that subdirectory
+       of `mount_path`, mirroring a typical split LVM layout.
+    Returns True on success, False on failure. Nothing is torn down on success
+    (loop device / VG are left active), consistent with how E01/qcow2 images
+    are left attached after this script runs.
+    """
+    size_bytes = sectors * 512
+    loop_dev = None
+    try:
+        loop_dev = subprocess.check_output(
+            ["losetup", "-o", str(byte_offset), "--sizelimit", str(size_bytes), "-f", "--show", real_image],
+            text=True
+        ).strip()
+        print(yellow(f"[!] LVM physical volume mapped to {loop_dev} (offset {byte_offset}, size {size_bytes} bytes)"))
+
+        subprocess.run(["vgscan", "--mknodes"], capture_output=True)
+        subprocess.run(["pvscan", "--cache", loop_dev], capture_output=True)
+
+        pvs_out = subprocess.check_output(["pvs", "--noheadings", "-o", "vg_name", loop_dev], text=True)
+        vg_names = sorted({l.strip() for l in pvs_out.splitlines() if l.strip()})
+        if not vg_names:
+            print(red(f"[-] No volume group found on {loop_dev}"))
+            subprocess.run(["losetup", "-d", loop_dev], capture_output=True)
+            return False
+
+        for vg_name in vg_names:
+            subprocess.run(["vgchange", "-ay", vg_name], check=True, capture_output=True)
+
+        lvs_out = subprocess.check_output(
+            ["lvs", "--noheadings", "-o", "lv_name,lv_path", "--separator", "|", *vg_names],
+            text=True
+        )
+        lvs = []
+        for line in lvs_out.splitlines():
+            parts = [p.strip() for p in line.strip().split("|")]
+            if len(parts) == 2 and parts[1]:
+                lvs.append((parts[0], parts[1]))
+
+        if not lvs:
+            print(red(f"[-] No logical volumes found in {', '.join(vg_names)}"))
+            for vg_name in vg_names:
+                subprocess.run(["vgchange", "-an", vg_name], capture_output=True)
+            subprocess.run(["losetup", "-d", loop_dev], capture_output=True)
+            return False
+
+        print(green(f"[+] Activated {len(lvs)} logical volume(s): {', '.join(n for n, _ in lvs)}"))
+
+        LINUX_INDICATORS   = ['etc/os-release', 'etc/passwd', 'bin/bash']
+        WINDOWS_INDICATORS = ['Windows/System32', 'Windows/system32', 'Users']
+        SUB_MOUNT_KEYWORDS = ['var', 'home', 'usr', 'opt', 'tmp']
+
+        root_lv  = None
+        remaining = []
+        for lv_name, lv_path in lvs:
+            probe_dir = f"/tmp/mat_lvm_probe_{lv_name}"
+            os.makedirs(probe_dir, exist_ok=True)
+            found_os = None
+            try:
+                r = subprocess.run(["mount", "-o", "ro,norecovery", lv_path, probe_dir],
+                                    capture_output=True, text=True, timeout=10)
+                if r.returncode != 0:
+                    r = subprocess.run(["mount", "-o", "ro", lv_path, probe_dir],
+                                        capture_output=True, text=True, timeout=10)
+                if r.returncode == 0:
+                    for indicator in LINUX_INDICATORS:
+                        if os.path.exists(os.path.join(probe_dir, indicator)):
+                            found_os = "Linux"
+                            break
+                    if not found_os:
+                        for indicator in WINDOWS_INDICATORS:
+                            if os.path.exists(os.path.join(probe_dir, indicator)):
+                                found_os = "Windows"
+                                break
+            except Exception:
+                pass
+            finally:
+                subprocess.run(["umount", probe_dir], capture_output=True)
+                try:
+                    os.rmdir(probe_dir)
+                except Exception:
+                    pass
+
+            if found_os and root_lv is None:
+                root_lv = (lv_name, lv_path, found_os)
+            else:
+                remaining.append((lv_name, lv_path))
+
+        if root_lv is None:
+            root_lv = (lvs[0][0], lvs[0][1], "Unknown")
+            remaining = lvs[1:]
+            print(yellow(f"[!] No OS indicators found via probe. Falling back to first LV: {root_lv[0]}"))
+
+        root_name, root_path, found_os = root_lv
+        try:
+            subprocess.run(["mount", "-o", "ro,norecovery", root_path, mount_path], check=True)
+        except subprocess.CalledProcessError:
+            subprocess.run(["mount", "-o", "ro", root_path, mount_path], check=True)
+        print(green(f"[+] Mounted LV '{root_name}' ({found_os}) at {mount_path}"))
+
+        for lv_name, lv_path in remaining:
+            matched_kw = next((kw for kw in SUB_MOUNT_KEYWORDS if kw in lv_name.lower()), None)
+            if not matched_kw:
+                print(yellow(f"[!] LV '{lv_name}' doesn't match a known mountpoint name — left unmounted (available at {lv_path})"))
+                continue
+            sub_mount = os.path.join(mount_path, matched_kw)
+            if not os.path.isdir(sub_mount):
+                print(yellow(f"[!] Skipping LV '{lv_name}': {sub_mount} doesn't exist on the root filesystem"))
+                continue
+            try:
+                try:
+                    subprocess.run(["mount", "-o", "ro,norecovery", lv_path, sub_mount], check=True)
+                except subprocess.CalledProcessError:
+                    subprocess.run(["mount", "-o", "ro", lv_path, sub_mount], check=True)
+                print(green(f"[+] Mounted LV '{lv_name}' at {sub_mount}"))
+            except Exception as e:
+                print(red(f"[-] Failed to mount LV '{lv_name}' at {sub_mount}: {e}"))
+
+        return True
+
+    except Exception as e:
+        print(red(f"[-] Failed to activate LVM volume: {e}"))
+        if loop_dev:
+            subprocess.run(["losetup", "-d", loop_dev], capture_output=True)
+        return False
+
+
+def _mount_boot_companion(real_image, partitions, exclude_part_num, mount_path):
+    """
+    LVM setups often keep /boot on its own plain partition (GRUB can't read
+    LVM directly). After mounting the LVM root at `mount_path`, look for such
+    a companion partition among the others and mount it at mount_path/boot.
+    Best-effort: prints a warning and returns without raising if none found.
+    """
+    boot_dir = os.path.join(mount_path, "boot")
+    if not os.path.isdir(boot_dir):
+        return
+
+    SKIP_TYPE_IDS   = {'5', 'f', 'ee', 'ef', 'ab', 'de', 'fb', 'fc', '8e', 'fd'}
+    BOOT_INDICATORS = ['grub', 'vmlinuz']
+
+    for i, line in enumerate(partitions, 1):
+        if i == exclude_part_num:
+            continue
+        cols = line.split()
+        if not cols:
+            continue
+
+        bootable = '*' in cols
+        s = 2 if bootable else 1
+        try:
+            start_sector = int(cols[s])
+            sectors      = int(cols[s + 2])
+        except (IndexError, ValueError):
+            continue
+
+        type_id = cols[s + 4].lower() if len(cols) > s + 4 else ''
+        if type_id in SKIP_TYPE_IDS:
+            continue
+
+        byte_offset = start_sector * 512
+        size_bytes  = sectors * 512
+        probe_dir   = f"/tmp/mat_boot_probe_{i}"
+        os.makedirs(probe_dir, exist_ok=True)
+        loop_dev   = None
+        found_boot = False
+        try:
+            # A dedicated losetup (rather than mount's own offset=/implicit-loop
+            # handling) is required here: mount_lvm_partition() already attached
+            # a loop device to this same real_image for the LVM PV, and asking
+            # `mount -o offset=` to set up a second implicit loop on a file that
+            # already has one fails ("existing loop device for <file>").
+            loop_dev = subprocess.check_output(
+                ["losetup", "-o", str(byte_offset), "--sizelimit", str(size_bytes), "-f", "--show", real_image],
+                text=True
+            ).strip()
+            r = subprocess.run(["mount", "-o", "ro,norecovery", loop_dev, probe_dir],
+                                capture_output=True, text=True, timeout=10)
+            if r.returncode != 0:
+                r = subprocess.run(["mount", "-o", "ro", loop_dev, probe_dir],
+                                    capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                entries = [e.lower() for e in os.listdir(probe_dir)]
+                found_boot = any(any(ind in e for ind in BOOT_INDICATORS) for e in entries)
+        except Exception:
+            pass
+        finally:
+            subprocess.run(["umount", probe_dir], capture_output=True)
+            try:
+                os.rmdir(probe_dir)
+            except Exception:
+                pass
+            if not found_boot and loop_dev:
+                subprocess.run(["losetup", "-d", loop_dev], capture_output=True)
+
+        if found_boot:
+            try:
+                subprocess.run(["mount", "-o", "ro,norecovery", loop_dev, boot_dir], check=True)
+            except subprocess.CalledProcessError:
+                subprocess.run(["mount", "-o", "ro", loop_dev, boot_dir], check=True)
+            print(green(f"[+] Mounted separate /boot partition {i} at {boot_dir}"))
+            return
+
+    print(yellow("[!] No separate /boot partition found to mount."))
+
+
+def parse_bitlocker_recovery_password(raw):
+    """
+    Extracts the 48-digit BitLocker numerical recovery password from `raw`,
+    tolerating the whole blob PowerShell prints (manage-bde -protectors -get /
+    Get-BitLockerVolume), e.g.:
+        Numerical Password:
+            ID: {XXXXXXXX-XXXX-...}
+            Password:
+                123456-123456-123456-123456-123456-123456-123456-123456
+    as well as a bare "123456-123456-...-123456" or 48 digits with no
+    separators at all. Returns the clean 48-digit string, or None if no
+    48-digit recovery key could be found in `raw`.
+    """
+    if not raw:
+        return None
+    m = re.search(r'(?:\d[\s-]*){48}', raw)
+    if not m:
+        return None
+    clean = re.sub(r'[^0-9]', '', m.group(0))
+    return clean if len(clean) == 48 else None
+
+
+def is_bitlocker_partition(real_image, byte_offset):
+    """
+    Probes whether the partition at `byte_offset` inside `real_image` is
+    BitLocker-encrypted. Deliberately reuses dislocker-metadata's own
+    signature check (-FVE-FS- / MSWIN4.1) instead of re-implementing
+    byte-offset magic parsing — returns False only on a clean signature
+    mismatch; any other outcome (metadata parsed fine, or a parse error past
+    the signature check, e.g. an unsupported volume GUID) is treated as
+    "this is BitLocker", since the volume may still be decryptable with
+    dislocker itself even when dislocker-metadata's own parsing is pickier.
+    Returns False (silently) if dislocker-metadata isn't installed.
+    """
+    if not shutil.which("dislocker-metadata"):
+        return False
+    result = subprocess.run(
+        ["dislocker-metadata", "-V", real_image, "-o", str(byte_offset)],
+        capture_output=True, text=True
+    )
+    if result.returncode == 0:
+        return True
+    # dislocker logs its errors to stdout, not stderr — check both anyway in
+    # case that changes in a future version.
+    combined = (result.stdout or '') + (result.stderr or '')
+    return "doesn't match the BitLocker's ones" not in combined
+
+
+def mount_bitlocker_partition(real_image, byte_offset, recovery_password, mount_path):
+    """
+    Decrypts a BitLocker-encrypted partition found inside `real_image` at
+    `byte_offset`, using dislocker and the numerical recovery password:
+    1. `dislocker -V real_image -O byte_offset -p<password>` decrypts the
+       volume through FUSE, exposing a virtual `dislocker-file` (a plain NTFS
+       container) inside a dedicated fuse mountpoint — this works directly
+       against the raw image at an offset, no dedicated loop device needed.
+    2. That virtual file is itself mounted read-only at `mount_path`, exactly
+       like any other NTFS partition handled elsewhere in this script.
+    Returns True on success, False on failure. Nothing is torn down on
+    success — the fuse mount and the final mount are both left active,
+    consistent with how E01/qcow2/LVM volumes are left attached after this
+    script runs.
+    """
+    if not shutil.which("dislocker"):
+        print(red("[-] dislocker isn't installed — cannot mount this BitLocker volume (apt install dislocker)."))
+        return False
+
+    clean_password = re.sub(r'[^0-9]', '', recovery_password or '')
+    if len(clean_password) != 48:
+        print(red(f"[-] BitLocker recovery password must be 48 digits once separators are stripped (got {len(clean_password)})."))
+        return False
+    # dislocker's own -p parser (is_valid_key() in recovery_password.c) requires
+    # the password in the exact dashed 55-char format (8 blocks of 6 digits
+    # separated by '-') — a bare 48-digit string fails its length check and
+    # silently falls through to "Unable to grab VMK or FVEK".
+    dashed_password = '-'.join(clean_password[i:i + 6] for i in range(0, 48, 6))
+
+    fuse_dir = None
+    for i in range(10):
+        candidate = "/mnt/mat_dislocker" if i == 0 else f"/mnt/mat_dislocker_{i}"
+        if not os.path.ismount(candidate):
+            os.makedirs(candidate, exist_ok=True)
+            fuse_dir = candidate
+            break
+    if fuse_dir is None:
+        print(red("[-] No free dislocker fuse mount point found"))
+        return False
+
+    print(yellow(f"[!] Decrypting BitLocker volume (offset {byte_offset}) via dislocker..."))
+    result = subprocess.run(
+        ["dislocker", "-V", real_image, "-O", str(byte_offset),
+         f"-p{dashed_password}", "-r", "--", fuse_dir],
+        capture_output=True, text=True
+    )
+
+    dislocker_file = os.path.join(fuse_dir, "dislocker-file")
+    if result.returncode != 0 or not os.path.exists(dislocker_file):
+        print(red(f"[-] dislocker failed to decrypt the volume: {result.stderr.strip() or result.stdout.strip()}"))
+        subprocess.run(["umount", fuse_dir], capture_output=True)
+        return False
+
+    print(green(f"[+] BitLocker volume decrypted, virtual NTFS container at {dislocker_file}"))
+
+    try:
+        subprocess.run(["mount", "-o", "ro,loop", dislocker_file, mount_path], check=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        print(red(f"[-] Failed to mount decrypted volume: {e.stderr.decode(errors='replace') if e.stderr else e}"))
+        subprocess.run(["umount", fuse_dir], capture_output=True)
+        return False
+
+    print(green(f"[+] Mounted decrypted BitLocker volume at {mount_path}"))
+    return True
 
 
 def index_results(platform, tag):
@@ -8167,6 +8836,18 @@ parser.add_argument("--image-directory", dest="image_directory", required=False,
                     help="Directory containing disk images. Triage all images found (.E01, .raw, .img, .qcow2, .001, .dmg).\n"
                          "-d becomes the base directory; mount points are created as <-d>/<image_stem>/.\n"
                          "Implies --automate. Mutually exclusive with -f/--image.")
+parser.add_argument("--bitlocker-password", dest="bitlocker_password", required=False, metavar="PASSWORD",
+                    help="BitLocker numerical recovery password for an encrypted partition, decrypted "
+                         "automatically via dislocker. Accepts the raw 48-digit key, the dashed form "
+                         "(123456-123456-...-123456), or the whole blob PowerShell prints "
+                         "(manage-bde -protectors -get / Get-BitLockerVolume), 'Numerical Password: "
+                         "ID: ... Password: ...' included — the 48-digit key is extracted from it.")
+parser.add_argument("--dpapi-masterkey", dest="dpapi_masterkey_file", required=False, metavar="FILE",
+                    help="Path to a text file containing already-decrypted DPAPI user masterkey(s) "
+                         "(e.g. from mimikatz's dpapi::masterkey), one per line as '{GUID}:{key-hex}' "
+                         "or a bare hex key. Used to decrypt Chrome/Brave/Edge saved passwords found on "
+                         "the mounted image, via chromium_blob_decrypt.py (requires pip install dpapick3 "
+                         "termcolor).")
 args = parser.parse_args()
 
 image_path = args.image
@@ -8175,6 +8856,14 @@ threads_number = args.threads
 automate = args.automate
 online = args.online
 tag = args.tag
+bitlocker_password = parse_bitlocker_recovery_password(args.bitlocker_password)
+if args.bitlocker_password and not bitlocker_password:
+    print(red("[-] --bitlocker-password: couldn't find a 48-digit recovery key in the value provided."))
+    sys.exit(1)
+
+if args.dpapi_masterkey_file and not os.path.exists(args.dpapi_masterkey_file):
+    print(red(f"[-] --dpapi-masterkey: file not found: {args.dpapi_masterkey_file}"))
+    sys.exit(1)
 
 if args.image_directory:
     img_dir = Path(args.image_directory)
@@ -8233,6 +8922,9 @@ if image_path:
     if not os.path.isfile(image_path):
         print(red(f"[-] Image file does not exist: {image_path}"))
         sys.exit(1)
+
+    is_lvm_mount = False
+    is_bitlocker_mount = False
 
     # Détection du format
     ext = image_path.lower().split('.')[-1]
@@ -8342,18 +9034,30 @@ if image_path:
             fallback_mount = os.path.join(mount_path, image_stem)
             if not os.path.exists(fallback_mount):
                 os.makedirs(fallback_mount)
-            try:
-                subprocess.run(["mount", "-o", "ro,norecovery", real_image, fallback_mount], check=True)
-                print(green(f"[+] Mounted directly at {fallback_mount}"))
-                mount_path = fallback_mount
-            except subprocess.CalledProcessError:
-                try:
-                    subprocess.run(["mount", "-o", "ro", real_image, fallback_mount], check=True)
-                    print(green(f"[+] Mounted directly at {fallback_mount} (ro only)"))
-                    mount_path = fallback_mount
-                except Exception as e:
-                    print(red(f"[-] Direct mount failed: {e}"))
+
+            if is_bitlocker_partition(real_image, 0):
+                print(yellow("[!] Whole-image volume is BitLocker-encrypted."))
+                if not bitlocker_password:
+                    print(red("[-] No --bitlocker-password provided — cannot decrypt this volume. Aborting."))
                     sys.exit(1)
+                if not mount_bitlocker_partition(real_image, 0, bitlocker_password, fallback_mount):
+                    print(red("[-] Failed to mount BitLocker volume."))
+                    sys.exit(1)
+                is_bitlocker_mount = True
+                mount_path = fallback_mount
+            else:
+                try:
+                    subprocess.run(["mount", "-o", "ro,norecovery", real_image, fallback_mount], check=True)
+                    print(green(f"[+] Mounted directly at {fallback_mount}"))
+                    mount_path = fallback_mount
+                except subprocess.CalledProcessError:
+                    try:
+                        subprocess.run(["mount", "-o", "ro", real_image, fallback_mount], check=True)
+                        print(green(f"[+] Mounted directly at {fallback_mount} (ro only)"))
+                        mount_path = fallback_mount
+                    except Exception as e:
+                        print(red(f"[-] Direct mount failed: {e}"))
+                        sys.exit(1)
         else:
             print(yellow("\n[+] Partitions found:"))
             for i, part in enumerate(partitions, 1):
@@ -8381,27 +9085,52 @@ if image_path:
             byte_offset = offset_sector * 512
             sub_part = chosen_line[0]
 
+            bootable_cols = chosen_line
+            s = 2 if "*" in bootable_cols else 1
+            part_type_id = bootable_cols[s + 4].lower() if len(bootable_cols) > s + 4 else ''
+            try:
+                part_sectors = int(bootable_cols[s + 2])
+            except (IndexError, ValueError):
+                part_sectors = 0
+
             # --- Montage ---
             if not os.path.exists(mount_path):
                 os.makedirs(mount_path)
 
-            # norecovery isn't a valid option for every filesystem (e.g. exFAT
-            # rejects it outright: "fsconfig() failed: exfat: Unknown parameter
-            # 'norecovery'") — try it first (needed for ext4/XFS/NTFS journal
-            # replay avoidance), then fall back without it.
-            try:
-                subprocess.run(["mount", "-o", f"ro,norecovery,offset={byte_offset}", real_image, mount_path], check=True)
-                print(green(f"[+] Mounted partition {part_num} at {mount_path} (offset {byte_offset})"))
-            except subprocess.CalledProcessError:
+            if part_type_id in ('8e', 'fd'):
+                print(yellow(f"[!] Partition {part_num} is an LVM physical volume — activating via losetup/vgchange..."))
+                if not mount_lvm_partition(real_image, byte_offset, part_sectors, mount_path):
+                    print(red("[-] Failed to mount LVM volume."))
+                    sys.exit(1)
+                is_lvm_mount = True
+                _mount_boot_companion(real_image, partitions, part_num, mount_path)
+            elif is_bitlocker_partition(real_image, byte_offset):
+                print(yellow(f"[!] Partition {part_num} is BitLocker-encrypted."))
+                if not bitlocker_password:
+                    print(red("[-] No --bitlocker-password provided — cannot decrypt this volume. Aborting."))
+                    sys.exit(1)
+                if not mount_bitlocker_partition(real_image, byte_offset, bitlocker_password, mount_path):
+                    print(red("[-] Failed to mount BitLocker volume."))
+                    sys.exit(1)
+                is_bitlocker_mount = True
+            else:
+                # norecovery isn't a valid option for every filesystem (e.g. exFAT
+                # rejects it outright: "fsconfig() failed: exfat: Unknown parameter
+                # 'norecovery'") — try it first (needed for ext4/XFS/NTFS journal
+                # replay avoidance), then fall back without it.
                 try:
-                    subprocess.run(["mount", "-o", f"ro,offset={byte_offset}", real_image, mount_path], check=True)
-                    print(green(f"[+] Mounted partition {part_num} at {mount_path} (offset {byte_offset}, ro only)"))
+                    subprocess.run(["mount", "-o", f"ro,norecovery,offset={byte_offset}", real_image, mount_path], check=True)
+                    print(green(f"[+] Mounted partition {part_num} at {mount_path} (offset {byte_offset})"))
+                except subprocess.CalledProcessError:
+                    try:
+                        subprocess.run(["mount", "-o", f"ro,offset={byte_offset}", real_image, mount_path], check=True)
+                        print(green(f"[+] Mounted partition {part_num} at {mount_path} (offset {byte_offset}, ro only)"))
+                    except Exception as e:
+                        print(red(f"[-] Failed to mount: {e}"))
+                        sys.exit(1)
                 except Exception as e:
                     print(red(f"[-] Failed to mount: {e}"))
                     sys.exit(1)
-            except Exception as e:
-                print(red(f"[-] Failed to mount: {e}"))
-                sys.exit(1)
 
 
 if not os.path.exists(mount_path):
@@ -8428,8 +9157,12 @@ if len(sys.argv) > 1:
                 print(f"Error creating folder {result_folder}: {e}")
         if platform == "Linux":
             computer_name = get_system_info(mount_path)
-            if image_path:
+            if image_path and not is_lvm_mount and not is_bitlocker_mount:
                 get_inode_table(computer_name, real_image, sub_part, byte_offset, image_format)
+            elif image_path and is_lvm_mount:
+                print(yellow("[!] Skipping inode table extraction: byte offset isn't meaningful on an LVM logical volume."))
+            elif image_path and is_bitlocker_mount:
+                print(yellow("[!] Skipping inode table extraction: byte offset isn't meaningful on a decrypted BitLocker volume."))
             get_network_info(mount_path, computer_name)
             get_linux_mount_point(mount_path, computer_name)
             get_users_and_groups(mount_path, computer_name)
@@ -8447,35 +9180,37 @@ if len(sys.argv) > 1:
             get_linux_logs(mount_path, computer_name)
             get_files_of_interest(mount_path, computer_name, threads_number, platform)
             find_potential_db_leaks(computer_name, mount_path)
-            get_instant_messaging(computer_name, mount_path)
+            get_instant_messaging(computer_name, mount_path, args.dpapi_masterkey_file)
             get_ia_apps(mount_path, computer_name)
         elif platform == "Windows":
             computer_name = get_windows_machine_name(mount_path)
-            if image_path:
+            if image_path and not is_bitlocker_mount:
                 get_mft(computer_name, image_path, byte_offset)
-            #get_windows_info(mount_path, computer_name)
-            #get_windows_network_info(mount_path, computer_name)
-            #get_windows_users(mount_path, computer_name)
-            #get_windows_groups(mount_path, computer_name)
-            #get_startup_services(mount_path, computer_name)
-            #get_windows_firewall_rules(mount_path, computer_name)
-            #get_windows_installed_roles(mount_path, computer_name)
-            #get_windows_installed_programs(mount_path, computer_name)
-            #get_windows_executed_programs(mount_path, computer_name)
-            #get_windows_scheduled_tasks(mount_path, computer_name)
-            #get_windows_full_registry(mount_path, computer_name)
-            #get_windows_credentials(mount_path, computer_name)
-            #get_windows_RCT(mount_path, computer_name)
-            #get_windows_rct_connections(mount_path, computer_name)
+            elif image_path and is_bitlocker_mount:
+                print(yellow("[!] Skipping MFT extraction: byte offset isn't meaningful on a decrypted BitLocker volume."))
+            get_windows_info(mount_path, computer_name)
+            get_windows_network_info(mount_path, computer_name)
+            get_windows_users(mount_path, computer_name)
+            get_windows_groups(mount_path, computer_name)
+            get_startup_services(mount_path, computer_name)
+            get_windows_firewall_rules(mount_path, computer_name)
+            get_windows_installed_roles(mount_path, computer_name)
+            get_windows_installed_programs(mount_path, computer_name)
+            get_windows_executed_programs(mount_path, computer_name)
+            get_windows_scheduled_tasks(mount_path, computer_name)
+            get_windows_full_registry(mount_path, computer_name)
+            get_windows_credentials(mount_path, computer_name)
+            get_windows_RCT(mount_path, computer_name)
+            get_windows_rct_connections(mount_path, computer_name)
             get_windows_browsing_history(mount_path, computer_name)
-            get_windows_browsing_data(mount_path, computer_name)
-            #get_windows_browsing_hindsight(computer_name, mount_path)
-            #hayabusa_evtx(mount_path, computer_name)
-            #get_windows_connections(mount_path, computer_name)
-            #get_files_of_interest(mount_path, computer_name, threads_number, platform)
-            #find_potential_db_leaks(computer_name, mount_path)
-            #get_instant_messaging(computer_name, mount_path)
-            #get_windows_docker(mount_path, computer_name)
+            get_windows_browsing_data(mount_path, computer_name, args.dpapi_masterkey_file)
+            get_windows_browsing_hindsight(computer_name, mount_path)
+            hayabusa_evtx(mount_path, computer_name)
+            get_windows_connections(mount_path, computer_name)
+            get_files_of_interest(mount_path, computer_name, threads_number, platform)
+            find_potential_db_leaks(computer_name, mount_path)
+            get_instant_messaging(computer_name, mount_path, args.dpapi_masterkey_file)
+            get_windows_docker(mount_path, computer_name)
             get_ia_apps(mount_path, computer_name)
         elif platform == "macOS":
             mac_root = os.path.join(mount_path, 'root')
@@ -8494,7 +9229,7 @@ if len(sys.argv) > 1:
             get_mac_connections(mac_root, mac_private, computer_name)
             get_files_of_interest(mac_root, computer_name, threads_number, platform)
             find_potential_db_leaks(computer_name, mac_root)
-            get_instant_messaging(computer_name, mac_root)
+            get_instant_messaging(computer_name, mac_root, args.dpapi_masterkey_file)
             get_ia_apps(mac_root, computer_name)
         else:
             print(yellow("[!] Unknown OS"))
@@ -8509,8 +9244,8 @@ if len(sys.argv) > 1:
                 get_browsing_history(mount_path, computer_name)
                 get_browsing_data(computer_name, mount_path)
                 find_potential_db_leaks(computer_name, mount_path)
-                get_instant_messaging(computer_name, mount_path)
-                
+                get_instant_messaging(computer_name, mount_path, args.dpapi_masterkey_file)
+
             else:
                 print("Script is going to exit.")
                 sys.exit(0)
