@@ -19,7 +19,7 @@ check_distrib(){
         DISTRO=$ID         # "debian" ou "ubuntu"
         version_id=$VERSION_ID  # ex: "11", "22.04"
     else
-        echo "Ce script d'installation ne supporte que Debian 11,12 et Ubuntu." >&2
+        echo "Ce script d'installation ne supporte que Debian 11,12, 13 et Ubuntu." >&2
         exit 1
     fi
 }
@@ -45,7 +45,9 @@ sudo apt-get install -y \
     git \
     libewf-dev \
     libtsk-dev \
-    libyaml-dev
+    libyaml-dev \
+    lvm2 \
+    dislocker
 
 echo -e "${YELLOW}[*] Création du Python virtual env...${NC}"
 python3 -m venv $VENV_PATH
@@ -73,7 +75,9 @@ pip3 install \
     pycryptodome \
     safe-pysha3 \
     lxml \
-    opentele
+    opentele \
+    dpapick3 \
+    termcolor
 
 echo -e "${YELLOW}[*] Installation de python-registry...${NC}"
 git clone https://github.com/williballenthin/python-registry.git /tmp/python-registry
@@ -83,16 +87,16 @@ cd
 rm -rf /tmp/python-registry
 
 echo -e "${YELLOW} [*] Vérification des dépendances locales... ${NC}"
-if [ ! -d "${CUR_DIR}/hayabusa" ]; then
-    echo -e "${YELLOW} hayabusa est manquant dans le dossier courant ${NC}" >&2
-    mkdir ${CUR_DIR}/hayabusa
+if [ ! -x "${CUR_DIR}/hayabusa/hayabusa" ]; then
+    echo -e "${YELLOW} hayabusa est manquant ou incomplet dans le dossier courant ${NC}" >&2
+    mkdir -p ${CUR_DIR}/hayabusa
     echo -e "${YELLOW}[*] Téléchargement de hayabusa...${NC}"
     cd ${CUR_DIR}/hayabusa
     wget "${HAYABUSA_URL}" -O hayabusa.zip
-    unzip hayabusa.zip >/dev/null 2>&1
+    unzip -o hayabusa.zip >/dev/null 2>&1
     rm hayabusa.zip
-    HAYABUSA_BIN=$(ls hayabusa*)
-    mv $HAYABUSA_BIN hayabusa
+    HAYABUSA_BIN=$(ls hayabusa-*-lin-x64-gnu 2>/dev/null | head -1)
+    mv "$HAYABUSA_BIN" hayabusa
     chmod +x ./hayabusa
     echo -e "${GREEN} [+] hayabusa a été mis en place.Pense à mettre à jour les règles SIGMA ${NC} !"
     cd ../
@@ -135,11 +139,16 @@ if ! command -v regripper >/dev/null 2>&1; then
         echo -e "${GREEN}[+] regripper a été installé avec succès !${NC}"
 fi
 
-if [ ! -f "./firefox_decrypt.py" ]; then
-    echo -e "${YELLOW} firefox_decrypt.py est manquant dans le dossier courant ${NC}" >&2
+if [ ! -f "${CUR_DIR}/modules/firefox_decrypt.py" ]; then
+    echo -e "${YELLOW} firefox_decrypt.py est manquant dans ${CUR_DIR}/modules/ ${NC}" >&2
     echo -e "${YELLOW}[*] Téléchargement de l'outil ${NC}"
-    wget "${FIREFOX_DECRYPT_URL}" -O "${CUR_DIR}/firefox_decrypt.py"
-    
+    mkdir -p "${CUR_DIR}/modules"
+    wget "${FIREFOX_DECRYPT_URL}" -O "${CUR_DIR}/modules/firefox_decrypt.py"
+
+fi
+
+if [ ! -f "${CUR_DIR}/modules/chromium_blob_decrypt.py" ]; then
+    echo -e "${YELLOW} [!] chromium_blob_decrypt.py est manquant dans ${CUR_DIR}/modules/ — requis pour --dpapi-masterkey (déchiffrement DPAPI/App-Bound-Encryption des identifiants Chrome/Brave/Edge). Pas de téléchargement automatique : placer le script manuellement dans modules/. ${NC}" >&2
 fi
 
 if [ ! -d "${CUR_DIR}/hindsight" ]; then
