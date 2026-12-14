@@ -2834,7 +2834,7 @@ def get_ia_apps(mount_path, computer_name):
 
         if prompt_rows:
             prompts_output_file = os.path.join(script_path, result_folder, "ia_prompts.csv")
-            prompt_columns = ['computer_name', 'ia_app', 'prompt', 'response', 'timestamp', 'source_file']
+            prompt_columns = ['computer_name', 'ia_app', 'ia_session', 'prompt', 'response', 'prompt_time', 'source_file']
             with open(prompts_output_file, mode='w', newline='', encoding='utf-8') as f:
                 writer = csv.DictWriter(f, fieldnames=prompt_columns)
                 writer.writeheader()
@@ -2921,10 +2921,11 @@ def _parse_claude_history_jsonl(path):
     """
     ~/.claude/history.jsonl backs Claude Code's shell-style prompt recall
     (up-arrow) — each line is {"display": <prompt text>, "timestamp":
-    <epoch ms>, "project": <cwd>}. No response is stored here; only used
-    as a fallback to catch prompts with no matching session transcript
-    (e.g. a crashed session, or a projects/ subfolder that got deleted).
-    Returns a list of (prompt, timestamp) tuples.
+    <epoch ms>, "project": <cwd>, "sessionId": <uuid>}. No response is
+    stored here; only used as a fallback to catch prompts with no matching
+    session transcript (e.g. a crashed session, or a projects/ subfolder
+    that got deleted).
+    Returns a list of (prompt, timestamp, session_id) tuples.
     """
     prompts = []
     try:
@@ -2950,7 +2951,8 @@ def _parse_claude_history_jsonl(path):
                     except Exception:
                         timestamp = ""
 
-                prompts.append((display, timestamp))
+                session_id = (entry.get("sessionId") or "").strip()
+                prompts.append((display, timestamp, session_id))
     except Exception as e:
         print(red(f"[-] Error reading {path}: {e}"))
     return prompts
@@ -2994,30 +2996,33 @@ def get_claude_code_prompts(claude_dirs, computer_name):
                     if not fname.endswith(".jsonl"):
                         continue
                     transcript_path = os.path.join(project_path, fname)
+                    session_id = fname[:-6]  # strip .jsonl → session UUID
                     for prompt, response, timestamp in _parse_claude_transcript(transcript_path):
                         seen_prompts.add(prompt)
                         rows.append({
                             "computer_name": computer_name,
                             "ia_app": "Claude Code",
+                            "ia_session": session_id,
                             "prompt": _escape_command_field(prompt),
                             "response": _escape_command_field(response),
-                            "timestamp": timestamp,
+                            "prompt_time": timestamp,
                             "source_file": transcript_path,
                         })
 
         # 2. history.jsonl (fallback for prompts with no matching transcript)
         history_path = os.path.join(claude_dir, "history.jsonl")
         if os.path.isfile(history_path):
-            for prompt, timestamp in _parse_claude_history_jsonl(history_path):
+            for prompt, timestamp, session_id in _parse_claude_history_jsonl(history_path):
                 if prompt in seen_prompts:
                     continue
                 seen_prompts.add(prompt)
                 rows.append({
                     "computer_name": computer_name,
                     "ia_app": "Claude Code",
+                    "ia_session": session_id,
                     "prompt": _escape_command_field(prompt),
                     "response": "",
-                    "timestamp": timestamp,
+                    "prompt_time": timestamp,
                     "source_file": history_path,
                 })
 
@@ -3175,9 +3180,10 @@ def get_aider_prompts(aider_dirs, computer_name):
                 rows.append({
                     "computer_name": computer_name,
                     "ia_app": "Aider",
+                    "ia_session": "",
                     "prompt": _escape_command_field(prompt),
                     "response": _escape_command_field(response),
-                    "timestamp": timestamp,
+                    "prompt_time": timestamp,
                     "source_file": chat_path,
                 })
 
@@ -3189,9 +3195,10 @@ def get_aider_prompts(aider_dirs, computer_name):
             rows.append({
                 "computer_name": computer_name,
                 "ia_app": "Aider",
+                "ia_session": "",
                 "prompt": _escape_command_field(prompt),
                 "response": "",
-                "timestamp": ts,
+                "prompt_time": ts,
                 "source_file": input_path,
             })
 
@@ -3569,30 +3576,31 @@ def get_windows_machine_name(mount_path):
         return computer_name
     else:
         path_to_reg_hive = (mount_path+ 'Windows/System32/config/SYSTEM')
-        reg = Registry.Registry(path_to_reg_hive)
         try:
+            reg = Registry.Registry(path_to_reg_hive)
             key = reg.open("ControlSet001\\Control\\ComputerName\\ComputerName")
+            for value in [v for v in key.values()
+                           if v.value_type() == Registry.RegSZ or
+                              v.value_type() == Registry.RegExpandSZ]:
+                if value.name() == "ComputerName":
+                    return value.value()
         except Registry.RegistryKeyNotFoundException:
-            print("Couldn't find Computer Name. Script terminated.")
-            sys.exit(1)
-
-        for value in [v for v in key.values() \
-                       if v.value_type() == Registry.RegSZ or \
-                          v.value_type() == Registry.RegExpandSZ]:
-    #result = print("%s: %s" % (value.name(), value.value()))
-            if value.name() == "ComputerName":
-                computer_name = value.value()
-                return computer_name
+            print(yellow("[!] ComputerName registry key not found — using 'Unknown'."))
+        except Exception as e:
+            print(yellow(f"[!] Could not read SYSTEM hive for ComputerName ({e}) — using 'Unknown'."))
+        return "Unknown"
 
 def get_windows_mounted_devices(mount_path):
     path_to_reg_hive = mount_path + 'Windows/System32/config/SYSTEM'
-    reg = Registry.Registry(path_to_reg_hive)
-
     try:
+        reg = Registry.Registry(path_to_reg_hive)
         key = reg.open("MountedDevices")
     except Registry.RegistryKeyNotFoundException:
-        print("Couldn't find the key. Exiting...")
-        sys.exit(-1)
+        print(yellow("[!] MountedDevices key not found — skipping."))
+        return
+    except Exception as e:
+        print(yellow(f"[!] Could not read SYSTEM hive for mounted devices ({e}) — skipping."))
+        return
 
     for value in key.values():
         print(f"{value.name()}")
@@ -3602,7 +3610,11 @@ def get_windows_disk_volumes(mount_path):
     chaine = "Volumes de disque"
     print(bandeau(chaine))
     path_to_reg_hive = mount_path + 'Windows/System32/config/SYSTEM'
-    reg = Registry.Registry(path_to_reg_hive)
+    try:
+        reg = Registry.Registry(path_to_reg_hive)
+    except Exception as e:
+        print(yellow(f"[!] Could not read SYSTEM hive for disk volumes ({e}) — skipping."))
+        return
 
     possible_disk_enum_path = [
         "CurrentControlSet\\Services\\Disk\\Enum",
@@ -3664,12 +3676,13 @@ def decode_product_key(digital_product_id):
 
 def get_windows_info(mount_path, computer_name):
     output_file = script_path + "/" + result_folder + "/" + "windows_system_info.csv"  # Assurez-vous que result_folder est défini si nécessaire
-    csv_columns = ['computer_name', 'windows_version', 'installation_date', 'ntp_server', 'last_update', 'last_event', 'keyboard_layout', 'license_key', 'proxy_server', 'proxy_enabled', 'timezone']
+    csv_columns = ['computer_name', 'windows_version', 'build_version', 'installation_date', 'ntp_server', 'last_update', 'last_event', 'keyboard_layout', 'license_key', 'proxy_server', 'proxy_enabled', 'timezone']
 
     # Initialisation des variables
     system_info = {
         'computer_name': computer_name,
         'windows_version': '',
+        'build_version': '',
         'installation_date': '',
         'ntp_server': '',
         'last_update': '',
@@ -3737,10 +3750,17 @@ def get_windows_info(mount_path, computer_name):
         reg = Registry.Registry(path_to_reg_hive)
         key = reg.open("Microsoft\\Windows NT\\CurrentVersion")
 
-        # Récupérer la version de Windows
+        # Récupérer la version de Windows et le build
+        build_number, ubr = '', ''
         for value in key.values():
             if value.name() == "ProductName":
                 system_info['windows_version'] = value.value()
+            elif value.name() == "CurrentBuildNumber":
+                build_number = str(value.value())
+            elif value.name() == "UBR":
+                ubr = str(value.value())
+        if build_number:
+            system_info['build_version'] = f"{build_number}.{ubr}" if ubr else build_number
 
         # Récupérer la date d'installation
         for value in key.values():
@@ -3837,16 +3857,20 @@ def get_windows_info(mount_path, computer_name):
 
 def get_windows_network_info(mount_path, computer_name):
     path_to_reg_hive = os.path.join(mount_path, 'Windows/System32/config/SYSTEM')
-    reg = Registry.Registry(path_to_reg_hive)
     output_file = script_path + "/" + result_folder + "/" + "windows_network_info.csv"
     print(yellow("[!] Retrieving network information"))
+    try:
+        reg = Registry.Registry(path_to_reg_hive)
+    except Exception as e:
+        print(yellow(f"[!] Could not read SYSTEM hive for network info ({e}) — skipping."))
+        return
     # Initialisation des données
     network_info = []
     counter = 0
     try:
         key = reg.open("ControlSet001\\Services\\Tcpip\\Parameters\\Interfaces")
     except Registry.RegistryKeyNotFoundException:
-        print(red("[-] Couldn't find the network informations. Exiting..."))
+        print(yellow("[!] Network interfaces key not found — skipping."))
         return
 
     for subkey in key.subkeys():
@@ -4136,7 +4160,11 @@ def get_windows_installed_roles(mount_path, computer_name):
     output_file = script_path + "/" + result_folder + "/" + "windows_roles.csv"
     #print(f"Role/Feature: {subkey.name()}")
     path_to_reg_hive = os.path.join(mount_path, 'Windows/System32/config/SOFTWARE')
-    reg = Registry.Registry(path_to_reg_hive)
+    try:
+        reg = Registry.Registry(path_to_reg_hive)
+    except Exception as e:
+        print(yellow(f"[!] Could not read SOFTWARE hive for Windows roles ({e}) — skipping."))
+        return
     print(yellow("[!] Retrieving Windows Roles informations..."))
 
     # Définir le chemin de la clé de registre pour les rôles et fonctionnalités installés
@@ -4145,7 +4173,7 @@ def get_windows_installed_roles(mount_path, computer_name):
     try:
         key = reg.open(key_path)
     except Registry.RegistryKeyNotFoundException:
-        print(red("[-] Couldn't find the key. Exiting..."))
+        print(yellow("[!] ServerManager roles key not found — skipping."))
         return
 
     try:
@@ -5121,30 +5149,97 @@ def hayabusa_evtx(mount_path, computer_name):
             print(f"[-] Hayabusa executable has to be in {script_path} folder.")
 
 
-def get_windows_credentials(mount_path, computer_name):
-    """Extract cleartext credentials from TBAL/ARSO LSA secrets."""
+def _load_dpapi_masterkey_pool(masterkey_file):
+    """Parse a GUID:key_hex:sha1_hex masterkey file → {guid_lower: key_bytes}."""
+    pool = {}
+    try:
+        with open(masterkey_file, 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                parts = line.split(':')
+                if len(parts) >= 2:
+                    try:
+                        pool[parts[0].strip().lower()] = bytes.fromhex(parts[1].strip())
+                    except ValueError:
+                        pass
+    except Exception:
+        pass
+    return pool
+
+
+def _decrypt_win_credential_file(cred_path, mk_pool):
+    """
+    Decrypt one Windows Credential Manager file using dpapick3 + impacket.
+    Returns dict(target, username, password, cred_type) or None on failure.
+    """
+    try:
+        from dpapick3 import blob as dpapi_blob_mod
+        from impacket.dpapi import CredentialFile, CREDENTIAL_BLOB, DPAPI_BLOB
+
+        with open(cred_path, 'rb') as f:
+            raw = f.read()
+
+        cf = CredentialFile(raw)
+        dpapi = dpapi_blob_mod.DPAPIBlob(bytes(cf['Data']))
+
+        mk_bytes = mk_pool.get(dpapi.mkguid.lower())
+        if not mk_bytes:
+            return None
+
+        if not dpapi.decrypt(mk_bytes):
+            return None
+
+        cred = CREDENTIAL_BLOB(dpapi.cleartext)
+        target   = cred['Target'].decode('utf-16le').rstrip('\x00')
+        username = cred['Username'].decode('utf-16le').rstrip('\x00')
+        try:
+            password = cred['Unknown3'].decode('utf-16le').rstrip('\x00')
+        except UnicodeDecodeError:
+            password = cred['Unknown3'].hex()
+        cred_type = cred['Type']
+        return {'target': target, 'username': username, 'password': password, 'cred_type': cred_type}
+    except Exception:
+        return None
+
+
+def get_windows_credentials(mount_path, computer_name, dpapi_masterkey_file=None):
+    """
+    Extract saved credentials into a single windows_credentials.csv:
+      - TBAL/ARSO auto-logon passwords (LSA secrets)
+      - WiFi saved passwords (WlanSvc profiles)
+      - RDP saved servers + UsernameHint (NTUSER.DAT registry)
+      - Windows Credential Manager blobs: RDP, SMB/NFS, Generic (DPAPI-decrypted
+        if --dpapi-masterkey is provided)
+    """
     try:
         import io
         import tempfile
+        import xml.etree.ElementTree as ET
         from contextlib import redirect_stdout
         from impacket.examples.secretsdump import LocalOperations, LSASecrets
     except ImportError as e:
         print(red(f"[-] Missing dependency: {e} — pip install impacket"))
         return
 
-    output_file = os.path.join(script_path, result_folder, "windows_credentials.csv")
-    print(yellow("[!] Extracting Windows credentials (TBAL/ARSO)..."))
+    output_file   = os.path.join(script_path, result_folder, "windows_credentials.csv")
+    fieldnames    = ['computer_name', 'cred_type', 'user', 'target',
+                     'username', 'password', 'notes', 'source']
+    all_creds     = []
+
+    def _row(cred_type, user='', target='', username='', password='', notes='', source=''):
+        return {'computer_name': computer_name, 'cred_type': cred_type,
+                'user': user, 'target': target, 'username': username,
+                'password': password, 'notes': notes, 'source': source}
 
     system_hive   = os.path.join(mount_path, 'Windows/System32/config/SYSTEM')
     security_hive = os.path.join(mount_path, 'Windows/System32/config/SECURITY')
 
-    for label, path in (('SYSTEM', system_hive), ('SECURITY', security_hive)):
-        if not os.path.exists(path):
-            print(red(f"[-] {label} hive not found: {path}"))
-            return
+    # ── 1. TBAL / ARSO (LSA secrets) ─────────────────────────────────────────
+    print(yellow("[!] Extracting Windows credentials (TBAL/ARSO + WiFi + Credential Manager)..."))
 
-    def _extract_password(blob):
-        """Scan for the longest UTF-16LE printable ASCII string in the blob."""
+    def _extract_utf16_password(blob):
         best = ''
         i = 0
         while i < len(blob) - 1:
@@ -5161,73 +5256,213 @@ def get_windows_credentials(mount_path, computer_name):
                 i += 1
         return best if len(best) >= 4 else None
 
-    credentials = []
+    if os.path.exists(system_hive) and os.path.exists(security_hive):
+        def _secret_callback(secret_type, secret):
+            name = str(secret_type)
+            if 'TBAL' not in name.upper():
+                return
+            blob     = secret if isinstance(secret, bytes) else secret.encode('latin-1')
+            password = _extract_utf16_password(blob)
+            if password:
+                print(green(f"[+] TBAL: {name} → {password}"))
+                all_creds.append(_row('TBAL', password=password, notes=name, source='LSA'))
 
-    def _secret_callback(secret_type, secret):
-        name = str(secret_type)
-        if 'TBAL' not in name.upper():
-            return
-        blob     = secret if isinstance(secret, bytes) else secret.encode('latin-1')
-        password = _extract_password(blob)
-        if password:
-            print(green(f"[+] TBAL credential found: {name} → {password}"))
-            credentials.append({
-                'computer_name': computer_name,
-                'password':      password,
-                'source':        f'TBAL:{name}',
-            })
+        def _parse_stdout_secrets(output):
+            import re as _re
+            for line in output.splitlines():
+                if 'TBAL' not in line.upper():
+                    continue
+                m = _re.match(r'^(\S+)\s*:\s*(?:0x)?([0-9a-fA-F]+)', line.strip())
+                if m:
+                    _secret_callback(m.group(1), bytes.fromhex(m.group(2)))
 
-    def _parse_stdout_secrets(output):
-        import re as _re
-        for line in output.splitlines():
-            if 'TBAL' not in line.upper():
-                continue
-            m = _re.match(r'^(\S+)\s*:\s*(?:0x)?([0-9a-fA-F]+)', line.strip())
-            if m:
-                _secret_callback(m.group(1), bytes.fromhex(m.group(2)))
-
-    tmp_dir = tempfile.mkdtemp(prefix='mat_tbal_')
-    try:
-        sys_copy = os.path.join(tmp_dir, 'SYSTEM')
-        sec_copy = os.path.join(tmp_dir, 'SECURITY')
-        shutil.copy2(system_hive,   sys_copy)
-        shutil.copy2(security_hive, sec_copy)
-
+        tmp_dir = tempfile.mkdtemp(prefix='mat_tbal_')
         try:
-            local_ops = LocalOperations(sys_copy)
-            boot_key  = local_ops.getBootKey()
-            print(green(f"[+] Boot key : {binascii.hexlify(boot_key).decode()}"))
-        except Exception as e:
-            print(red(f"[-] Boot key extraction failed: {e}"))
-            return
-
-        try:
-            lsa = LSASecrets(sec_copy, boot_key, None, isRemote=False)
+            sys_copy = os.path.join(tmp_dir, 'SYSTEM')
+            sec_copy = os.path.join(tmp_dir, 'SECURITY')
+            shutil.copy2(system_hive,   sys_copy)
+            shutil.copy2(security_hive, sec_copy)
             try:
-                lsa.dumpSecrets(_secret_callback)
-            except TypeError:
-                print(yellow("[!] Older impacket — falling back to stdout capture"))
-                buf = io.StringIO()
-                with redirect_stdout(buf):
-                    lsa.dumpSecrets()
-                _parse_stdout_secrets(buf.getvalue())
-        except Exception as e:
-            print(red(f"[-] LSA secrets extraction failed: {e}"))
-            return
+                local_ops = LocalOperations(sys_copy)
+                boot_key  = local_ops.getBootKey()
+                print(green(f"[+] Boot key: {binascii.hexlify(boot_key).decode()}"))
+                lsa = LSASecrets(sec_copy, boot_key, None, isRemote=False)
+                try:
+                    lsa.dumpSecrets(_secret_callback)
+                except TypeError:
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        lsa.dumpSecrets()
+                    _parse_stdout_secrets(buf.getvalue())
+            except Exception as e:
+                print(yellow(f"[!] TBAL extraction failed: {e}"))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    else:
+        print(yellow("[!] SYSTEM/SECURITY hive missing — skipping TBAL"))
 
-        fieldnames = ['computer_name', 'password', 'source']
-        with open(output_file, mode='w', newline='', encoding='utf-8') as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(credentials)
+    # ── 2. WiFi saved passwords (WlanSvc XML profiles) ───────────────────────
+    wlan_base = os.path.join(mount_path, 'ProgramData', 'Microsoft', 'Wlansvc',
+                             'Profiles', 'Interfaces')
+    if os.path.isdir(wlan_base):
+        NS = 'http://www.microsoft.com/networking/WLAN/profile/v1'
+        for iface_guid in os.listdir(wlan_base):
+            iface_dir = os.path.join(wlan_base, iface_guid)
+            if not os.path.isdir(iface_dir):
+                continue
+            for xml_file in os.listdir(iface_dir):
+                if not xml_file.endswith('.xml'):
+                    continue
+                xml_path = os.path.join(iface_dir, xml_file)
+                try:
+                    tree = ET.parse(xml_path)
+                    root = tree.getroot()
+                    ssid_el = root.find(f'.//{{{NS}}}SSID/{{{NS}}}name')
+                    ssid = ssid_el.text.strip() if ssid_el is not None else xml_file[:-4]
+                    protected_el = root.find(f'.//{{{NS}}}sharedKey/{{{NS}}}protected')
+                    key_el       = root.find(f'.//{{{NS}}}sharedKey/{{{NS}}}keyMaterial')
+                    if key_el is None:
+                        continue
+                    key_material = key_el.text.strip() if key_el.text else ''
+                    is_protected = (protected_el is not None and
+                                    protected_el.text.strip().lower() == 'true')
+                    if is_protected:
+                        # DPAPI-protected with SYSTEM key — store hex, note encryption
+                        all_creds.append(_row('WiFi', target=ssid,
+                                              notes='DPAPI-encrypted', password=key_material,
+                                              source=xml_path))
+                        print(yellow(f"[!] WiFi {ssid}: DPAPI-encrypted key material"))
+                    else:
+                        all_creds.append(_row('WiFi', target=ssid,
+                                              password=key_material, source=xml_path))
+                        print(green(f"[+] WiFi {ssid}: {key_material}"))
+                except Exception as e:
+                    print(yellow(f"[!] Could not parse WiFi profile {xml_path}: {e}"))
 
-        if credentials:
-            print(green(f"[+] {len(credentials)} credential(s) written to {output_file}"))
-        else:
-            print(yellow("[!] No TBAL credentials found on this machine"))
+    # ── 3. Per-user: RDP registry hint + Credential Manager blobs ────────────
+    mk_pool   = _load_dpapi_masterkey_pool(dpapi_masterkey_file) if dpapi_masterkey_file else {}
+    users_dir = os.path.join(mount_path, 'Users')
+    if not os.path.isdir(users_dir):
+        _write_creds()
+        return
 
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    # Map RDP hostname → row index for later enrichment with decrypted creds
+    rdp_index = {}
+
+    for user_dir in sorted(os.listdir(users_dir)):
+        if user_dir in ('Default', 'Default User', 'Public', 'All Users'):
+            continue
+        user_path = os.path.join(users_dir, user_dir)
+        if not os.path.isdir(user_path):
+            continue
+
+        # 3a. RDP saved servers (registry — always available)
+        ntuser_path = os.path.join(user_path, 'NTUSER.DAT')
+        if os.path.exists(ntuser_path):
+            try:
+                reg     = Registry.Registry(ntuser_path)
+                ts_key  = reg.open('Software\\Microsoft\\Terminal Server Client\\Servers')
+                for srv_key in ts_key.subkeys():
+                    hostname = srv_key.name()
+                    hint = ''
+                    try:
+                        hint = srv_key.value('UsernameHint').value()
+                    except Exception:
+                        pass
+                    row = _row('RDP', user=user_dir, target=hostname,
+                               notes=f'hint:{hint}' if hint else '', source=ntuser_path)
+                    rdp_index[(user_dir, hostname.lower())] = len(all_creds)
+                    all_creds.append(row)
+                    print(green(f"[+] RDP {hostname}  hint={hint or '(none)'}  [{user_dir}]"))
+            except Registry.RegistryKeyNotFoundException:
+                pass
+            except Exception as e:
+                print(yellow(f"[!] Terminal Server Client key unreadable for {user_dir}: {e}"))
+
+        # 3b. Credential Manager blobs — scan always, decrypt if masterkey available
+        for cred_subdir in ('AppData/Roaming/Microsoft/Credentials',
+                            'AppData/Local/Microsoft/Credentials'):
+            cred_dir = os.path.join(user_path, *cred_subdir.split('/'))
+            if not os.path.isdir(cred_dir):
+                continue
+            for cred_fname in os.listdir(cred_dir):
+                cred_path = os.path.join(cred_dir, cred_fname)
+                if not os.path.isfile(cred_path):
+                    continue
+
+                # Always try to parse the DPAPI blob to get mkguid + raw bytes
+                mkguid    = ''
+                blob_hex  = ''
+                try:
+                    from dpapick3 import blob as _dpapi_blob_mod
+                    with open(cred_path, 'rb') as _f:
+                        _raw = _f.read()
+                    from impacket.dpapi import CredentialFile as _CF
+                    _cf   = _CF(_raw)
+                    _blob = _dpapi_blob_mod.DPAPIBlob(bytes(_cf['Data']))
+                    mkguid   = _blob.mkguid
+                    blob_hex = bytes(_cf['Data']).hex()
+                except Exception:
+                    blob_hex = open(cred_path, 'rb').read().hex() if os.path.isfile(cred_path) else ''
+
+                # Attempt decryption
+                res = _decrypt_win_credential_file(cred_path, mk_pool) if mk_pool else None
+
+                if res:
+                    target   = res['target']
+                    username = res['username']
+                    password = res['password']
+                    t_upper  = target.upper()
+
+                    if t_upper.startswith('TERMSRV/'):
+                        host = target.split('/', 1)[1]
+                        key  = (user_dir, host.lower())
+                        if key in rdp_index:
+                            row = all_creds[rdp_index[key]]
+                            row['username'] = username
+                            row['password'] = password
+                            row['notes']    = (row['notes'] + '|blob:decrypted').lstrip('|')
+                            print(green(f"[+] RDP cred decrypted: {host}  {username}"))
+                            continue
+                        cred_type = 'RDP'
+                    elif target.startswith('\\\\') or t_upper.startswith('DOMAIN:'):
+                        cred_type = 'SMB/NFS'
+                    else:
+                        cred_type = 'Generic'
+
+                    all_creds.append(_row(cred_type, user=user_dir, target=target,
+                                          username=username, password=password,
+                                          source=cred_path))
+                    print(green(f"[+] {cred_type} cred decrypted: {target}  {username}"))
+                else:
+                    # Blob exists but cannot be decrypted — store raw hex
+                    notes = f'mkguid:{mkguid}|undecrypted' if mkguid else 'undecrypted'
+                    all_creds.append(_row('CredBlob', user=user_dir,
+                                          password=blob_hex, notes=notes,
+                                          source=cred_path))
+                    print(yellow(f"[!] CredBlob found (undecrypted)  mkguid={mkguid or '?'}  [{user_dir}]"))
+
+        # Mark RDP registry rows that have no matching blob at all
+        for key, idx in rdp_index.items():
+            if key[0] == user_dir:
+                row = all_creds[idx]
+                if not row['password'] and 'blob:decrypted' not in row.get('notes', ''):
+                    row['notes'] = (row['notes'] + '|no_saved_cred').lstrip('|')
+
+    # ── Write all to windows_credentials.csv ─────────────────────────────────
+    with open(output_file, mode='w', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(all_creds)
+
+    if all_creds:
+        by_type = {}
+        for r in all_creds:
+            by_type[r['cred_type']] = by_type.get(r['cred_type'], 0) + 1
+        summary = ', '.join(f"{v} {k}" for k, v in sorted(by_type.items()))
+        print(green(f"[+] {len(all_creds)} credential(s) written to {output_file} ({summary})"))
+    else:
+        print(yellow("[!] No credentials found"))
 
 
 def get_windows_RCT(mount_path, computer_name):
@@ -9199,7 +9434,7 @@ if len(sys.argv) > 1:
             get_windows_executed_programs(mount_path, computer_name)
             get_windows_scheduled_tasks(mount_path, computer_name)
             get_windows_full_registry(mount_path, computer_name)
-            get_windows_credentials(mount_path, computer_name)
+            get_windows_credentials(mount_path, computer_name, args.dpapi_masterkey_file)
             get_windows_RCT(mount_path, computer_name)
             get_windows_rct_connections(mount_path, computer_name)
             get_windows_browsing_history(mount_path, computer_name)
