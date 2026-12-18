@@ -2651,18 +2651,20 @@ _IA_DIR_NAMES = {
 _IA_FILE_NAMES = {
     ".aider.chat.history.md": "Aider",
     ".aider.input.history":   "Aider",
+    "opencode.json":          "OpenCode",
 }
 
 # Répertoires identifiant une app uniquement quand leur parent est un dossier
 # de données applicatives (AppData/Roaming, .config, Application Support, etc.)
 _IA_APPDATA_NAMES = {
-    "Cursor":     "Cursor",
-    "ChatGPT":    "ChatGPT",
-    "Perplexity": "Perplexity",
-    "Jan":        "Jan.ai",
-    "LM Studio":  "LM Studio",
-    "nomic.ai":   "GPT4All",
-    "Continue":   "Continue.dev",
+    "Cursor":      "Cursor",
+    "ChatGPT":     "ChatGPT",
+    "Perplexity":  "Perplexity",
+    "Jan":         "Jan.ai",
+    "LM Studio":   "LM Studio",
+    "nomic.ai":    "GPT4All",
+    "Continue":    "Continue.dev",
+    "Antigravity": "Antigravity",
 }
 
 _APPDATA_PARENTS = {
@@ -2748,16 +2750,39 @@ def _get_aider_account(aider_dir):
     return "; ".join(f"{p}={k}" for p, k in found.items())
 
 
+def get_gaming_platforms(mount_path, computer_name):
+    print(yellow("[!] Searching for gaming platform artifacts (Steam, Origin/EA)..."))
+    try:
+        import importlib.util
+        mod_path = os.path.join(os.path.dirname(__file__), "modules", "gaming_retrieve.py")
+        if not os.path.isfile(mod_path):
+            print(red("[-] modules/gaming_retrieve.py not found — skipping."))
+            return
+        spec   = importlib.util.spec_from_file_location("gaming_retrieve", mod_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        output_dir = os.path.join(script_path, result_folder)
+        n_acc, n_fr = module.run(mount_path, computer_name, output_dir)
+        if n_acc:
+            print(green(f"[+] Gaming: {n_acc} account(s), {n_fr} friend(s) written to {output_dir}"))
+        else:
+            print(yellow("[!] Gaming: no accounts found."))
+    except Exception as e:
+        print(red(f"[-] Error in get_gaming_platforms: {e}"))
+
+
 def get_ia_apps(mount_path, computer_name):
     output_file = os.path.join(script_path, result_folder, "ia_apps.csv")
     csv_columns  = ['computer_name', 'ia_app', 'ia_account', 'file_path']
     print(yellow("[!] Searching for AI assistant application artifacts (full FS scan)..."))
 
     try:
-        counter     = 0
-        reported    = set()   # évite les doublons (même chemin via chemins symlinks)
-        claude_dirs = []      # .claude dirs found -> fed to get_claude_code_prompts() below
-        aider_dirs  = set()   # dirs containing .aider.* files -> fed to get_aider_prompts() below
+        counter               = 0
+        reported              = set()
+        claude_dirs           = []
+        aider_dirs            = set()
+        antigravity_brain_dirs = []
+        copilot_vscode_dirs   = []
 
         with open(output_file, mode='w', newline='', encoding='utf-8') as csvfile:
             writer = csv.DictWriter(csvfile, fieldnames=csv_columns)
@@ -2800,12 +2825,25 @@ def get_ia_apps(mount_path, computer_name):
 
                     # 2. github.copilot* dans un dossier extensions VS Code
                     if d.startswith("github.copilot") and parent_name == "extensions":
-                        _write("GitHub Copilot", full_d)
+                        vscode_data_dir = os.path.dirname(root)
+                        account = _get_copilot_account(vscode_data_dir)
+                        _write("GitHub Copilot", full_d, account)
+                        if vscode_data_dir not in copilot_vscode_dirs:
+                            copilot_vscode_dirs.append(vscode_data_dir)
                         continue
 
                     # 3. Nom d'app sous un parent "appdata"
                     if d in _IA_APPDATA_NAMES and parent_name in _APPDATA_PARENTS:
-                        _write(_IA_APPDATA_NAMES[d], full_d)
+                        app_name = _IA_APPDATA_NAMES[d]
+                        account  = ""
+                        if app_name == "Antigravity":
+                            account = _get_antigravity_account(full_d)
+                            # brain dir: home is 2 levels above AppData/Roaming
+                            home_dir = os.path.dirname(os.path.dirname(root))
+                            brain = os.path.join(home_dir, ".gemini", "antigravity", "brain")
+                            if os.path.isdir(brain):
+                                antigravity_brain_dirs.append(brain)
+                        _write(app_name, full_d, account)
                         dirs.remove(d)
                         continue
 
@@ -2816,6 +2854,8 @@ def get_ia_apps(mount_path, computer_name):
                         if _IA_FILE_NAMES[f] == "Aider":
                             account = _get_aider_account(root)
                             aider_dirs.add(root)
+                        elif _IA_FILE_NAMES[f] == "OpenCode":
+                            account = _get_opencode_account(os.path.join(root, f))
                         _write(_IA_FILE_NAMES[f], os.path.join(root, f), account)
 
         if counter >= 1:
@@ -2829,6 +2869,10 @@ def get_ia_apps(mount_path, computer_name):
         prompt_rows = []
         if claude_dirs:
             prompt_rows.extend(get_claude_code_prompts(claude_dirs, computer_name))
+        if antigravity_brain_dirs:
+            prompt_rows.extend(get_antigravity_prompts(antigravity_brain_dirs, computer_name))
+        if copilot_vscode_dirs:
+            prompt_rows.extend(get_copilot_prompts(copilot_vscode_dirs, computer_name))
         if aider_dirs:
             prompt_rows.extend(get_aider_prompts(sorted(aider_dirs), computer_name))
 
@@ -2843,6 +2887,254 @@ def get_ia_apps(mount_path, computer_name):
 
     except Exception as e:
         print(red(f"[-] Error writing IA apps info: {e}"))
+
+
+def _get_opencode_account(config_path):
+    """OpenCode has no login on the Windows FS — API keys are in WSL global config."""
+    return ""
+
+
+def _get_copilot_account(vscode_data_dir):
+    """
+    Extract GitHub username from VS Code's GitHub auth sessions.
+    Path: <vscode_data_dir>/User/globalStorage/vscode.github-authentication/sessions.json
+    """
+    sessions_path = os.path.join(vscode_data_dir, "User", "globalStorage",
+                                  "vscode.github-authentication", "sessions.json")
+    if not os.path.isfile(sessions_path):
+        return ""
+    try:
+        with open(sessions_path, "r", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f)
+        sessions = data if isinstance(data, list) else list(data.values()) if isinstance(data, dict) else []
+        for s in sessions:
+            if isinstance(s, dict):
+                label = s.get("account", {}).get("label", "")
+                if label:
+                    return label
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_copilot_chat_file(path):
+    """
+    Parse a Copilot Chat conversation JSON file.
+    Handles VS Code's conversations.json and chatHistory.json formats.
+    Returns [(prompt, response, timestamp), ...]
+    """
+    pairs = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f)
+
+        convs = []
+        if isinstance(data, dict):
+            convs = data.get("conversations", []) or data.get("chats", [])
+        elif isinstance(data, list):
+            convs = data
+
+        for conv in convs:
+            if not isinstance(conv, dict):
+                continue
+            session_ts = conv.get("creationDate", conv.get("lastMessageDate", ""))
+            requests = conv.get("requests", conv.get("messages", []))
+            for req in requests:
+                if not isinstance(req, dict):
+                    continue
+                # prompt
+                msg = req.get("message", req.get("prompt", req.get("text", "")))
+                if isinstance(msg, dict):
+                    prompt = msg.get("text", "") or " ".join(
+                        p.get("value", "") for p in msg.get("parts", []) if isinstance(p, dict)
+                    )
+                else:
+                    prompt = str(msg) if msg else ""
+                # response
+                resp = req.get("response", req.get("reply", []))
+                if isinstance(resp, list):
+                    response = " ".join(
+                        r.get("value", "") for r in resp
+                        if isinstance(r, dict) and not r.get("isCanceled")
+                    )
+                elif isinstance(resp, str):
+                    response = resp
+                else:
+                    response = ""
+                timestamp = req.get("timestamp", session_ts)
+                if prompt.strip():
+                    pairs.append((prompt.strip(), response.strip(), timestamp))
+    except Exception:
+        pass
+    return pairs
+
+
+def get_copilot_prompts(vscode_data_dirs, computer_name):
+    """
+    Walk VS Code User/workspaceStorage for Copilot Chat conversation files.
+    Also checks globalStorage/github.copilot-chat/.
+    Returns rows for ia_prompts.csv.
+    """
+    rows = []
+    seen = set()
+
+    _CHAT_CANDIDATES = [
+        ("github.copilot.chat",  "conversations.json"),
+        ("github.copilot-chat",  "conversations.json"),
+        ("vscode.chat",          "chatHistory.json"),
+    ]
+
+    for vscode_data_dir in vscode_data_dirs:
+        # workspaceStorage
+        ws_root = os.path.join(vscode_data_dir, "User", "workspaceStorage")
+        if os.path.isdir(ws_root):
+            for ws_hash in os.listdir(ws_root):
+                ws_dir = os.path.join(ws_root, ws_hash)
+                if not os.path.isdir(ws_dir):
+                    continue
+                for sub, fname in _CHAT_CANDIDATES:
+                    chat_path = os.path.join(ws_dir, sub, fname)
+                    if not os.path.isfile(chat_path) or chat_path in seen:
+                        continue
+                    seen.add(chat_path)
+                    for prompt, response, ts in _parse_copilot_chat_file(chat_path):
+                        rows.append({
+                            "computer_name": computer_name,
+                            "ia_app":        "GitHub Copilot",
+                            "ia_session":    ws_hash[:8],
+                            "prompt":        prompt,
+                            "response":      response,
+                            "prompt_time":   ts,
+                            "source_file":   chat_path,
+                        })
+        # globalStorage
+        global_chat = os.path.join(vscode_data_dir, "User", "globalStorage", "github.copilot-chat")
+        for fname in ("conversations.json", "chatHistory.json"):
+            chat_path = os.path.join(global_chat, fname)
+            if os.path.isfile(chat_path) and chat_path not in seen:
+                seen.add(chat_path)
+                for prompt, response, ts in _parse_copilot_chat_file(chat_path):
+                    rows.append({
+                        "computer_name": computer_name,
+                        "ia_app":        "GitHub Copilot",
+                        "ia_session":    "global",
+                        "prompt":        prompt,
+                        "response":      response,
+                        "prompt_time":   ts,
+                        "source_file":   chat_path,
+                    })
+    return rows
+
+
+def _get_antigravity_account(appdata_path):
+    """Read Antigravity account from AppData/Roaming/Antigravity/app_storage.json."""
+    p = os.path.join(appdata_path, "app_storage.json")
+    if not os.path.isfile(p):
+        return ""
+    try:
+        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f)
+        return data.get("agy.onboarding.lastLoginUsername", "") or ""
+    except Exception:
+        return ""
+
+
+def _parse_antigravity_transcript(path):
+    """
+    Parse one Antigravity transcript.jsonl into (prompt, response, timestamp) tuples.
+    USER_EXPLICIT/USER_INPUT → prompt (between <USER_REQUEST> tags).
+    MODEL/PLANNER_RESPONSE  → response (thinking field).
+    Fallback for agentic sub-conversations: SYSTEM/SYSTEM_MESSAGE as prompt.
+    """
+    pairs = []
+    pending_prompt = None
+    pending_timestamp = None
+    pending_response_parts = []
+
+    def _flush():
+        if pending_prompt is not None:
+            pairs.append((
+                pending_prompt,
+                "\n".join(pending_response_parts).strip(),
+                pending_timestamp or "",
+            ))
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except Exception:
+                    continue
+
+                source    = event.get("source", "")
+                etype     = event.get("type", "")
+                content   = event.get("content", "") or ""
+                timestamp = event.get("created_at", "")
+
+                if source == "USER_EXPLICIT" and etype == "USER_INPUT":
+                    m = re.search(r'<USER_REQUEST>(.*?)</USER_REQUEST>', content, re.DOTALL)
+                    text = m.group(1).strip() if m else content[:500].strip()
+                    if text:
+                        _flush()
+                        pending_prompt = text
+                        pending_timestamp = timestamp
+                        pending_response_parts = []
+
+                elif source == "SYSTEM" and etype == "SYSTEM_MESSAGE" and pending_prompt is None:
+                    # Agentic sub-conv: no USER_EXPLICIT, forwarded request in content
+                    m = re.search(r'content=(.+?)(?:\n|$)', content)
+                    text = (m.group(1).strip() if m else content[:300].strip())
+                    if text:
+                        _flush()
+                        pending_prompt = text
+                        pending_timestamp = timestamp
+                        pending_response_parts = []
+
+                elif source == "MODEL" and etype == "PLANNER_RESPONSE" and pending_prompt is not None:
+                    thinking = event.get("thinking", "").strip()
+                    if thinking:
+                        pending_response_parts.append(thinking)
+
+        _flush()
+    except Exception:
+        pass
+    return pairs
+
+
+def get_antigravity_prompts(brain_dirs, computer_name):
+    """
+    Sub-function of get_ia_apps(): parse Antigravity conversation transcripts.
+    brain_dirs: list of ~/.gemini/antigravity/brain/ paths found during FS walk.
+    Returns rows for ia_prompts.csv.
+    """
+    print(yellow("[!] Antigravity detected — parsing conversation history ..."))
+    rows = []
+    for brain_dir in brain_dirs:
+        try:
+            for conv_id in os.listdir(brain_dir):
+                transcript = os.path.join(
+                    brain_dir, conv_id,
+                    ".system_generated", "logs", "transcript.jsonl",
+                )
+                if not os.path.isfile(transcript):
+                    continue
+                for prompt, response, timestamp in _parse_antigravity_transcript(transcript):
+                    rows.append({
+                        "computer_name": computer_name,
+                        "ia_app":        "Antigravity",
+                        "ia_session":    conv_id,
+                        "prompt":        _escape_command_field(prompt),
+                        "response":      _escape_command_field(response),
+                        "prompt_time":   timestamp,
+                        "source_file":   transcript,
+                    })
+        except Exception:
+            pass
+    return rows
 
 
 def _parse_claude_transcript(path):
@@ -3521,12 +3813,56 @@ def get_windows_docker(mount_path, computer_name):
                                     for fname in os.listdir(local_state):
                                         if fname.lower().endswith(".vhdx"):
                                             vhdx = os.path.join(local_state, fname)
+                                            print(yellow(f"[!] WSL distro disk found: {pkg_name} → {vhdx}"))
+                                            if automate:
+                                                do_mount = 'y'
+                                            else:
+                                                do_mount = input("    Mount and analyze? (y/N) ").strip().lower()
+                                            if do_mount != 'y':
+                                                _add_artifact("wsl_distro_disk", vhdx)
+                                                continue
                                             vhdx_mount, nbd_dev, tmp_vhdx = _mount_vhdx(vhdx)
                                             found_container = False
                                             if vhdx_mount:
                                                 try:
                                                     for row in _collect_docker_containers(vhdx_mount, computer_name):
                                                         _add_container(row, container_app=f"wsl:{pkg_name}")
+                                                        found_container = True
+                                                finally:
+                                                    _umount_vhdx(vhdx_mount, nbd_dev, tmp_vhdx)
+                                            if not found_container:
+                                                _add_artifact("wsl_distro_disk", vhdx)
+                                except Exception:
+                                    pass
+                        except Exception:
+                            pass
+
+                    # AppData\Local\wsl\{GUID}\*.vhdx — nouveau format WSL (Windows 11 / wsl --install)
+                    wsl_new = os.path.join(user_path, "AppData", "Local", "wsl")
+                    if os.path.isdir(wsl_new):
+                        try:
+                            for guid_name in os.listdir(wsl_new):
+                                guid_dir = os.path.join(wsl_new, guid_name)
+                                if not os.path.isdir(guid_dir):
+                                    continue
+                                try:
+                                    for fname in os.listdir(guid_dir):
+                                        if fname.lower().endswith(".vhdx"):
+                                            vhdx = os.path.join(guid_dir, fname)
+                                            print(yellow(f"[!] WSL distro disk found: {guid_name} → {vhdx}"))
+                                            if automate:
+                                                do_mount = 'y'
+                                            else:
+                                                do_mount = input("    Mount and analyze? (y/N) ").strip().lower()
+                                            if do_mount != 'y':
+                                                _add_artifact("wsl_distro_disk", vhdx)
+                                                continue
+                                            vhdx_mount, nbd_dev, tmp_vhdx = _mount_vhdx(vhdx)
+                                            found_container = False
+                                            if vhdx_mount:
+                                                try:
+                                                    for row in _collect_docker_containers(vhdx_mount, computer_name):
+                                                        _add_container(row, container_app=f"wsl_new:{guid_name}")
                                                         found_container = True
                                                 finally:
                                                     _umount_vhdx(vhdx_mount, nbd_dev, tmp_vhdx)
@@ -3964,19 +4300,61 @@ def get_startup_services(mount_path, computer_name):
         print(green(f"[+] Windows services information has been written to {output_file}"))
 
 
+def _get_ms_accounts(software_path):
+    """
+    Returns {username_lower: email} for accounts linked to a Microsoft account.
+    Reads SOFTWARE\\Microsoft\\IdentityStore\\LogonCache (subkey name = email,
+    SAMName value = local username). Falls back to LogonUI LastLoggedOnUser.
+    """
+    result = {}
+    try:
+        reg = Registry.Registry(software_path)
+        try:
+            cache = reg.open("Microsoft\\IdentityStore\\LogonCache")
+            for provider in cache.subkeys():
+                for entry in provider.subkeys():
+                    try:
+                        sam_name = entry.value("SAMName").value().lower()
+                        email = entry.name()
+                        if "@" in email:
+                            result[sam_name] = email
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        # Fallback: LogonUI (single last user)
+        try:
+            logonui = reg.open("Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI")
+            last_user = ""
+            for v in logonui.values():
+                if v.name() == "LastLoggedOnUser":
+                    last_user = v.value()
+            if "@" in last_user:
+                display = last_user.split("@")[0].lower().replace("microsoftaccount\\", "")
+                if display not in result:
+                    result[display] = last_user
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return result
+
+
 def get_windows_users(mount_path, computer_name):
     print(yellow("[!] Retrieving Windows Users informations..."))
     try:
-        sam_file = os.path.join(mount_path, 'Windows/System32/config/SAM')
+        sam_file      = os.path.join(mount_path, 'Windows/System32/config/SAM')
+        software_file = os.path.join(mount_path, 'Windows/System32/config/SOFTWARE')
         regripper_path = "/usr/bin/regripper"
         output_file = os.path.join(script_path, result_folder, "windows_users.csv")
+
+        ms_accounts = _get_ms_accounts(software_file) if os.path.isfile(software_file) else {}
 
         if os.path.exists(regripper_path):
             regripper_cmd = f"{regripper_path} -a -r {sam_file}"
             result_regripper = subprocess.run(regripper_cmd, shell=True, capture_output=True, text=True)
             output = result_regripper.stdout
 
-            # Vérifiez si l'output est vide
             if not output.strip():
                 print(red("[-] No output from regripper."))
                 return
@@ -3985,18 +4363,25 @@ def get_windows_users(mount_path, computer_name):
             users = []
             counter = 0
             with open(output_file, mode='w', newline='', encoding='utf-8') as f:
-                writer = csv.DictWriter(f, fieldnames=['computer_name', 'username', 'full_name', 'account_type', 'creation_date', 'last_login_date', 'login_count', 'rid'])
+                writer = csv.DictWriter(f, fieldnames=[
+                    'computer_name', 'username', 'full_name', 'account_type',
+                    'creation_date', 'last_login_date', 'login_count', 'rid',
+                    'account_provider', 'linked_account',
+                ])
                 writer.writeheader()
-                user_info = {}  # Dictionnaire pour stocker les infos utilisateur
+                user_info = {}
                 for line in lines:
                     if "Username" in line:
-                        if user_info:  # Si des données utilisateur sont déjà présentes, les ajouter avant de commencer un nouveau bloc
-                            user_info["computer_name"] = computer_name  # Ajout du nom de l'ordinateur
+                        if user_info:
+                            uname = user_info.get("username", "").lower()
+                            email = ms_accounts.get(uname, "")
+                            user_info["account_provider"] = "microsoft" if email else "local"
+                            user_info["linked_account"]   = email
+                            user_info["computer_name"]    = computer_name
                             users.append(user_info)
                             writer.writerow(user_info)
-                            user_info = {}  # Réinitialiser pour le prochain utilisateur
-                        username = line.split(":")[1].strip()
-                        user_info["username"] = username
+                            user_info = {}
+                        user_info["username"] = line.split(":")[1].strip()
                     elif "Full Name" in line:
                         user_info["full_name"] = line.split(":")[1].strip()
                     elif "Account Type" in line:
@@ -4010,8 +4395,12 @@ def get_windows_users(mount_path, computer_name):
                     elif "Embedded RID" in line:
                         user_info["rid"] = line.split(":")[1].strip()
 
-                if user_info:  # Ajouter les dernières données utilisateur
-                    user_info["computer_name"] = computer_name
+                if user_info:
+                    uname = user_info.get("username", "").lower()
+                    email = ms_accounts.get(uname, "")
+                    user_info["account_provider"] = "microsoft" if email else "local"
+                    user_info["linked_account"]   = email
+                    user_info["computer_name"]    = computer_name
                     users.append(user_info)
                     writer.writerow(user_info)
                     counter += 1
@@ -6958,6 +7347,331 @@ def get_instant_messaging(computer_name, mount_path, dpapi_masterkey_file=None):
         _discord_dumped = set()
         _signal_dumped = set()
 
+        def _discord_json_to_csv(dump_dir: str):
+            """Convert discord_decrypt.py JSON dump into discord_messages.csv."""
+            msg_file = os.path.join(script_path, result_folder, "discord_messages.csv")
+            msg_cols = ['computer_name', 'channel_id', 'message_to', 'message_to_id',
+                        'message_from', 'message_from_id', 'timestamp', 'content', 'attachments']
+            rows = []
+            try:
+                for fname in os.listdir(dump_dir):
+                    if not fname.endswith('.json') or not fname.startswith('dm_'):
+                        continue
+                    # dm_<username>_<channel_id>.json
+                    stem = fname[3:-5]        # strip "dm_" and ".json"
+                    parts = stem.rsplit('_', 1)
+                    partner  = parts[0] if len(parts) == 2 else stem
+                    chan_id  = parts[1] if len(parts) == 2 else ''
+                    try:
+                        with open(os.path.join(dump_dir, fname), encoding='utf-8', errors='ignore') as f:
+                            messages = json.load(f)
+                        if not isinstance(messages, list):
+                            continue
+                        for msg in messages:
+                            content = msg.get('content', '') or ''
+                            if not content and not msg.get('attachments'):
+                                continue  # skip empty/call events
+                            author = msg.get('author', {})
+                            msg_from = (author.get('global_name') or
+                                        author.get('username') or
+                                        author.get('id', ''))
+                            msg_from_id = author.get('id', '')
+                            ts = msg.get('timestamp', '')
+                            attach_parts = []
+                            for a in msg.get('attachments', []):
+                                attach_parts.append(
+                                    a.get('filename', '') + '|' + a.get('url', '')
+                                )
+                            rows.append({
+                                'computer_name':  computer_name,
+                                'channel_id':     chan_id,
+                                'message_to':     partner,
+                                'message_to_id':  '',
+                                'message_from':   msg_from,
+                                'message_from_id': msg_from_id,
+                                'timestamp':      ts,
+                                'content':        content,
+                                'attachments':    '; '.join(attach_parts),
+                            })
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            if rows:
+                file_exists = os.path.isfile(msg_file)
+                with open(msg_file, 'a', newline='', encoding='utf-8') as f:
+                    writer = csv.DictWriter(f, fieldnames=msg_cols)
+                    if not file_exists:
+                        writer.writeheader()
+                    writer.writerows(rows)
+                print(green(f"[+] {len(rows)} Discord message(s) written to {msg_file}"))
+            else:
+                print(yellow("[!] Discord dump: no messages to convert to CSV"))
+
+        def _scan_discord_browser_cache():
+            """
+            Scan browser caches (Edge, Chrome, Firefox, Opera) for Discord API
+            message responses cached as gzip blobs in Chromium block-cache data files.
+            Appends found messages to discord_messages.csv.
+            """
+            import zlib, mmap as _mmap, json as _json
+            GZ_SIG = b'\x1f\x8b'
+            MSG_COLS = ['computer_name', 'channel_id', 'message_to', 'message_to_id',
+                        'message_from', 'message_from_id', 'timestamp', 'content', 'attachments']
+
+            # Browser Cache_Data dirs — relative to a Windows user profile
+            BROWSER_CACHE_RELPATHS = [
+                os.path.join("AppData", "Local", "Microsoft", "Edge",
+                             "User Data", "Default", "Cache", "Cache_Data"),
+                os.path.join("AppData", "Local", "Google", "Chrome",
+                             "User Data", "Default", "Cache", "Cache_Data"),
+                os.path.join("AppData", "Local", "Google", "Chrome",
+                             "User", "Default", "Cache", "Cache_Data"),
+                os.path.join("AppData", "Local", "Opera Software",
+                             "Opera GX Stable", "Default", "Cache", "Cache_Data"),
+                os.path.join("AppData", "Local", "Opera Software",
+                             "Opera Stable", "Default", "Cache", "Cache_Data"),
+                os.path.join("AppData", "Roaming", "Mozilla", "Firefox",
+                             "Profiles"),  # Firefox: special handling below
+            ]
+            # Data files in Chromium block cache that hold HTTP response bodies
+            DATA_FILES = ["data_2", "data_3"]
+
+            msg_file = os.path.join(script_path, result_folder, "discord_messages.csv")
+            rows = []
+            seen = set()  # (channel_id, msg_id) dedup
+
+            # Find user profile roots
+            users_root = os.path.join(mount_path, "Users")
+            if not os.path.isdir(users_root):
+                return
+            user_dirs = [os.path.join(users_root, u)
+                         for u in os.listdir(users_root)
+                         if os.path.isdir(os.path.join(users_root, u))
+                         and u.lower() not in ('public', 'default', 'default user', 'all users')]
+
+            cache_dirs_to_scan = []
+            for user_dir in user_dirs:
+                for rel in BROWSER_CACHE_RELPATHS:
+                    full = os.path.join(user_dir, rel)
+                    if rel.endswith("Profiles"):
+                        # Firefox: each profile has a cache2/entries dir
+                        if os.path.isdir(full):
+                            for prof in os.listdir(full):
+                                e = os.path.join(full, prof, "cache2", "entries")
+                                if os.path.isdir(e):
+                                    cache_dirs_to_scan.append(('firefox', e))
+                    elif os.path.isdir(full):
+                        cache_dirs_to_scan.append(('chromium', full))
+
+            def _parse_msg(msg):
+                if not isinstance(msg, dict) or 'channel_id' not in msg:
+                    return None
+                content = msg.get('content', '') or ''
+                attachments = msg.get('attachments', []) or []
+                if not content and not attachments:
+                    return None  # skip empty/call events
+                author      = msg.get('author', {}) or {}
+                msg_from    = (author.get('global_name') or
+                               author.get('username') or
+                               author.get('id', ''))
+                msg_from_id = author.get('id', '')
+                attach_parts = [
+                    (a.get('filename', '') + '|' + a.get('url', ''))
+                    for a in attachments if isinstance(a, dict)
+                ]
+                return {
+                    'computer_name':   computer_name,
+                    'channel_id':      msg.get('channel_id', ''),
+                    'message_to':      '',   # channel name not available from cache
+                    'message_to_id':   '',
+                    'message_from':    msg_from,
+                    'message_from_id': msg_from_id,
+                    'timestamp':       msg.get('timestamp', ''),
+                    'content':         content,
+                    'attachments':     '; '.join(attach_parts),
+                }
+
+            for kind, cache_dir in cache_dirs_to_scan:
+                if kind == 'chromium':
+                    for data_fname in DATA_FILES:
+                        fpath = os.path.join(cache_dir, data_fname)
+                        if not os.path.isfile(fpath):
+                            continue
+                        try:
+                            with open(fpath, 'rb') as _f:
+                                with _mmap.mmap(_f.fileno(), 0, access=_mmap.ACCESS_READ) as mm:
+                                    pos = 0
+                                    while True:
+                                        idx = mm.find(GZ_SIG, pos)
+                                        if idx == -1:
+                                            break
+                                        pos = idx + 2
+                                        chunk = bytes(mm[idx:min(len(mm), idx + 131072)])
+                                        try:
+                                            dec = zlib.decompress(chunk, 16 + 15)
+                                        except Exception:
+                                            continue
+                                        if b'"channel_id"' not in dec or b'"author"' not in dec:
+                                            continue
+                                        start = dec.find(b'[{')
+                                        if start == -1:
+                                            start = dec.find(b'{')
+                                        if start == -1:
+                                            continue
+                                        try:
+                                            arr = _json.loads(dec[start:])
+                                        except Exception:
+                                            continue
+                                        if not isinstance(arr, list):
+                                            arr = [arr]
+                                        for msg in arr:
+                                            mid = msg.get('id', '')
+                                            cid = msg.get('channel_id', '')
+                                            key = (cid, mid)
+                                            if key in seen:
+                                                continue
+                                            row = _parse_msg(msg)
+                                            if row:
+                                                seen.add(key)
+                                                rows.append(row)
+                        except Exception:
+                            pass
+
+                elif kind == 'firefox':
+                    # Firefox cache2 entries: flat files, each is an HTTP response
+                    # (no compression header needed — body may be raw JSON)
+                    try:
+                        for entry_file in os.listdir(cache_dir):
+                            fpath = os.path.join(cache_dir, entry_file)
+                            try:
+                                raw = open(fpath, 'rb').read()
+                                if b'"channel_id"' not in raw or b'"author"' not in raw:
+                                    continue
+                                start = raw.find(b'[{')
+                                if start == -1:
+                                    start = raw.find(b'{')
+                                if start == -1:
+                                    continue
+                                arr = _json.loads(raw[start:])
+                                if not isinstance(arr, list):
+                                    arr = [arr]
+                                for msg in arr:
+                                    mid = msg.get('id', '')
+                                    cid = msg.get('channel_id', '')
+                                    key = (cid, mid)
+                                    if key in seen:
+                                        continue
+                                    row = _parse_msg(msg)
+                                    if row:
+                                        seen.add(key)
+                                        rows.append(row)
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+            if rows:
+                file_exists = os.path.isfile(msg_file)
+                with open(msg_file, 'a', newline='', encoding='utf-8') as _f:
+                    _w = csv.DictWriter(_f, fieldnames=MSG_COLS)
+                    if not file_exists:
+                        _w.writeheader()
+                    _w.writerows(rows)
+                print(green(f"[+] {len(rows)} Discord message(s) from browser cache → {msg_file}"))
+            else:
+                print(yellow("[!] No Discord messages found in browser caches"))
+
+            # --- Token scan: browser Local Storage LevelDB ---
+            # Discord Web stores its token in localStorage (_https://discord.com\x00\x01token)
+            # Edge/Chrome: Local State is in User Data/, LevelDB is in User Data/Default/
+            # → pass User Data/ as base_dir, scan Default/Local Storage/leveldb directly
+            # Opera: Local State and LevelDB are both in the profile root
+            BROWSER_LDB_PATHS = [
+                # (base_dir_rel, ldb_subpath, browser_name)
+                (os.path.join("AppData", "Local", "Microsoft", "Edge", "User Data"),
+                 os.path.join("Default", "Local Storage", "leveldb"), "Edge"),
+                (os.path.join("AppData", "Local", "Google", "Chrome", "User Data"),
+                 os.path.join("Default", "Local Storage", "leveldb"), "Chrome"),
+                (os.path.join("AppData", "Local", "Google", "Chrome", "User"),
+                 os.path.join("Default", "Local Storage", "leveldb"), "Chrome"),
+                (os.path.join("AppData", "Local", "Opera Software", "Opera GX Stable"),
+                 os.path.join("Local Storage", "leveldb"), "Opera GX"),
+                (os.path.join("AppData", "Local", "Opera Software", "Opera Stable"),
+                 os.path.join("Local Storage", "leveldb"), "Opera"),
+            ]
+            found_tokens = []  # list of (browser_name, ldb_dir, token)
+            try:
+                import importlib.util as _ilu_dc
+                from pathlib import Path as _DCPath
+                _dc_script_path = os.path.join(os.path.dirname(__file__),
+                                               "modules", "discord_decrypt.py")
+                if os.path.exists(_dc_script_path):
+                    _dc_spec = _ilu_dc.spec_from_file_location("discord_decrypt",
+                                                                _dc_script_path)
+                    _dc_mod = _ilu_dc.module_from_spec(_dc_spec)
+                    _dc_spec.loader.exec_module(_dc_mod)
+                    for user_dir in user_dirs:
+                        for base_rel, ldb_sub, browser_name in BROWSER_LDB_PATHS:
+                            base_dir = os.path.join(user_dir, base_rel)
+                            ldb_dir  = _DCPath(os.path.join(base_dir, ldb_sub))
+                            if not ldb_dir.is_dir():
+                                continue
+                            try:
+                                _tok_results = _dc_mod.scan_ldb_files(
+                                    ldb_dir, oscrypt_key=None, require_token_nearby=True)
+                                for _tr in (_tok_results or []):
+                                    _tok = _tr.get("token", "")
+                                    if _tok:
+                                        found_tokens.append((browser_name, str(ldb_dir), _tok))
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+            return found_tokens
+
+        # Scan browser caches for Discord messages + token search in Local Storage
+        print(yellow("[!] Scanning browser caches for Discord messages..."))
+        _dc_browser_tokens = _scan_discord_browser_cache()
+
+        print(yellow("[!] Searching for Discord token in browser Local Storage..."))
+        _dc_script = os.path.join(os.path.dirname(__file__), "modules", "discord_decrypt.py")
+        _seen_dc_tokens = set()
+        if not _dc_browser_tokens:
+            print(yellow("[!] No Discord token found in browser Local Storage"))
+        for _bname, _bprofile, _btok in (_dc_browser_tokens or []):
+            if _btok in _seen_dc_tokens:
+                continue
+            _seen_dc_tokens.add(_btok)
+            print(green(f"[+] Discord token found in {_bname} localStorage"))
+            writer.writerow({
+                'computer_name': computer_name,
+                'im_app':        f'Discord Web ({_bname})',
+                'im_account':    '',
+                'im_password':   _btok,
+                'file_path':     os.path.join(_bprofile, "Local Storage", "leveldb"),
+            })
+            counter += 1
+            if not automate:
+                _dump_bweb = input(f"[?] Dump Discord messages with this token? (yes/no): ").strip().lower()
+                if _dump_bweb == "yes" and os.path.exists(_dc_script):
+                    _dc_web_out = os.path.join(script_path, result_folder, "discord_dump")
+                    os.makedirs(_dc_web_out, exist_ok=True)
+                    try:
+                        _r = subprocess.run([
+                            sys.executable, _dc_script,
+                            "--token", _btok,
+                            "--dump-messages", "--attachments",
+                            "--output", _dc_web_out,
+                        ])
+                        if _r.returncode != 0:
+                            print(red(f"[-] discord_decrypt.py exited with code {_r.returncode}"))
+                        else:
+                            print(green(f"[+] Discord Web dump saved to {_dc_web_out}"))
+                            _discord_json_to_csv(_dc_web_out)
+                    except Exception as _bwe:
+                        print(red(f"[-] Error running discord_decrypt.py: {_bwe}"))
+
         for root, dirs, files in os.walk(mount_path):
             # ---- qTox ----
             for file in files:
@@ -7080,6 +7794,7 @@ except BaseException as tdesktop_error:
                     #print(result)
                     stdout = result.stdout.strip()
                     stderr = result.stderr.strip()
+                    tg_user_id = ''
 
                     # Si stderr n'est pas vide, on enregistre l'erreur
                     if stderr:
@@ -7111,6 +7826,38 @@ except BaseException as tdesktop_error:
                         'file_path': tdata_path
                     })
                     counter += 1
+                # --- Telegram IndexedDB extraction (offline, no network) ---
+                _tg_indexeddb_csv = os.path.join(script_path, result_folder,
+                                                  "windows_browser_indexeddb.csv")
+                _tg_out_dir = os.path.join(script_path, result_folder)
+                if os.path.isfile(_tg_indexeddb_csv):
+                    try:
+                        import importlib.util as _ilu
+                        _tg_mod_path = os.path.join(os.path.dirname(__file__), "modules",
+                                                     "telegram_retrieve.py")
+                        _spec = _ilu.spec_from_file_location("telegram_retrieve", _tg_mod_path)
+                        _tg_mod = _ilu.module_from_spec(_spec)
+                        _spec.loader.exec_module(_tg_mod)
+                        _tg_idb_result = _tg_mod.extract_indexeddb(
+                            _tg_indexeddb_csv, computer_name, _tg_out_dir)
+                        _tg_self = _tg_idb_result.get('self', {}) if _tg_idb_result else {}
+                        if _tg_self or _tg_idb_result:
+                            _tg_idb_account = (
+                                f"{_tg_self.get('telegram_id', '')};"
+                                f"@{_tg_self.get('username', '')};"
+                                f"{_tg_self.get('phone', '')}"
+                            ).strip(';')
+                            writer.writerow({
+                                'computer_name': computer_name,
+                                'im_app':        'Telegram Web (IndexedDB)',
+                                'im_account':    _tg_idb_account,
+                                'im_password':   '',
+                                'file_path':     _tg_indexeddb_csv,
+                            })
+                            counter += 1
+                    except Exception as _tg_e:
+                        print(yellow(f"[!] Telegram IndexedDB extraction skipped: {_tg_e}"))
+
                 # --- Telegram dump via telegram_retrieve.py ---
                 if not automate:
                     tdata_path_for_dump = os.path.join(root, "tdata")
@@ -7123,10 +7870,13 @@ except BaseException as tdesktop_error:
                             os.makedirs(telegram_out, exist_ok=True)
                             if os.path.exists(tg_script):
                                 try:
+                                    _tg_msg_csv = os.path.join(script_path, result_folder,
+                                                                  "telegram_messages.csv")
                                     tg_result = subprocess.run([
                                         sys.executable, tg_script, tdata_path_for_dump,
                                         "--dump-messages", "--attachments",
-                                        "--output", telegram_out
+                                        "--output", telegram_out,
+                                        "--messages-csv", _tg_msg_csv,
                                     ])
                                     if tg_result.returncode != 0:
                                         print(red(f"[-] telegram_retrieve.py exited with code {tg_result.returncode}"))
@@ -7170,6 +7920,7 @@ except BaseException as tdesktop_error:
                                         print(red(f"[-] discord_decrypt.py exited with code {dc_result.returncode}"))
                                     else:
                                         print(green(f"[+] Discord dump saved to {discord_out}"))
+                                        _discord_json_to_csv(discord_out)
                                 except Exception as dc_e:
                                     print(red(f"[-] Error running discord_decrypt.py: {dc_e}"))
                             else:
@@ -7180,51 +7931,76 @@ except BaseException as tdesktop_error:
                 email = ""
                 username = ""
                 token = ""
+                _discord_lc_path = os.path.join(root, "discord")
                 try:
-                    leveldb_dir = os.path.join(root, "discord", "Local Storage", "leveldb")
-                    scope_file = os.path.join(root, "discord", "sentry", "scope_v3.json")
+                    scope_file = os.path.join(_discord_lc_path, "sentry", "scope_v3.json")
                     if os.path.exists(scope_file):
                         with open(scope_file, "r", encoding="utf-8") as f:
                             data = json.load(f)
                         user_id = data.get("scope", {}).get("user", {}).get("id", "")
-                        email = data.get("scope", {}).get("user", {}).get("email", "")
+                        email   = data.get("scope", {}).get("user", {}).get("email", "")
                         username = data.get("scope", {}).get("user", {}).get("username", "")
-                    if user_id:
+
+                    # Attempt token extraction from IndexedDB/LevelDB without masterkey
+                    discord_script = os.path.join(os.path.dirname(__file__), "modules", "discord_decrypt.py")
+                    if os.path.exists(discord_script):
+                        try:
+                            import importlib.util
+                            _spec = importlib.util.spec_from_file_location("discord_decrypt", discord_script)
+                            _dc   = importlib.util.module_from_spec(_spec)
+                            _spec.loader.exec_module(_dc)
+                            from pathlib import Path as _Path
+                            _results = _dc.find_discord_token(
+                                discord_dir    = _Path(_discord_lc_path),
+                                masterkey_dir  = None,
+                                preloaded_keys = None,
+                            )
+                            if _results:
+                                token = _results[0].get("token", "")
+                                if token:
+                                    print(green(f"[+] Discord plaintext token found for {username or email or user_id}"))
+                        except Exception as _dc_e:
+                            pass  # encrypted token without masterkey — expected, not an error
+
+                    if user_id or token:
                         writer.writerow({
                             'computer_name': computer_name,
-                            'im_app': 'Discord',
-                            'im_account': f"{user_id};{email}",
-                            'im_password': token,
-                            'file_path': f"{scope_file}"
+                            'im_app':        'Discord',
+                            'im_account':    f"{user_id};{email}" if user_id else email,
+                            'im_password':   token,
+                            'file_path':     _discord_lc_path,
                         })
                         counter += 1
 
                 except Exception as e:
                     print(red(f"Error retrieving Discord information : {e}"))
-                if dpapi_masterkey_file and not automate:
-                    _discord_lc_path = os.path.join(root, "discord")
+
+                if not automate:
                     if _discord_lc_path not in _discord_dumped:
                         _discord_dumped.add(_discord_lc_path)
-                        dump_discord_lc = input(f"[?] Discord found in {_discord_lc_path}. Dump messages & attachments via discord_decrypt.py? (yes/no): ").strip().lower()
-                        if dump_discord_lc == "yes":
-                            discord_script = os.path.join(os.path.dirname(__file__), "modules", "discord_decrypt.py")
-                            discord_out = os.path.join(script_path, result_folder, "discord_dump")
-                            os.makedirs(discord_out, exist_ok=True)
-                            if os.path.exists(discord_script):
-                                try:
-                                    dc_result = subprocess.run(
-                                        ["python3", discord_script, "--discord-dir", _discord_lc_path,
-                                         "--masterkey-file", dpapi_masterkey_file,
-                                         "--dump-messages", "--attachments", "--output", discord_out]
-                                    )
-                                    if dc_result.returncode != 0:
-                                        print(red(f"[-] discord_decrypt.py exited with code {dc_result.returncode}"))
-                                    else:
-                                        print(green(f"[+] Discord dump saved to {discord_out}"))
-                                except Exception as dc_e:
-                                    print(red(f"[-] Error running discord_decrypt.py: {dc_e}"))
-                            else:
-                                print(red("[-] modules/discord_decrypt.py not found — skipping Discord dump."))
+                        # Propose dump if token found (no masterkey needed) OR if masterkey available
+                        can_dump = bool(token) or bool(dpapi_masterkey_file)
+                        if can_dump:
+                            dump_discord_lc = input(f"[?] Discord found in {_discord_lc_path}. Dump messages & attachments? (yes/no): ").strip().lower()
+                            if dump_discord_lc == "yes":
+                                if os.path.exists(discord_script):
+                                    discord_out = os.path.join(script_path, result_folder, "discord_dump")
+                                    os.makedirs(discord_out, exist_ok=True)
+                                    try:
+                                        cmd = ["python3", discord_script, "--discord-dir", _discord_lc_path,
+                                               "--dump-messages", "--attachments", "--output", discord_out]
+                                        if dpapi_masterkey_file:
+                                            cmd += ["--masterkey-file", dpapi_masterkey_file]
+                                        dc_result = subprocess.run(cmd)
+                                        if dc_result.returncode != 0:
+                                            print(red(f"[-] discord_decrypt.py exited with code {dc_result.returncode}"))
+                                        else:
+                                            print(green(f"[+] Discord dump saved to {discord_out}"))
+                                            _discord_json_to_csv(discord_out)
+                                    except Exception as dc_e:
+                                        print(red(f"[-] Error running discord_decrypt.py: {dc_e}"))
+                                else:
+                                    print(red("[-] modules/discord_decrypt.py not found."))
             # ---- Psi+ ----
             if "psi+" in dirs or "psi-plus" in dirs or ".psi" in dirs or "psi" in dirs:
                 try:
@@ -9446,6 +10222,7 @@ if len(sys.argv) > 1:
             find_potential_db_leaks(computer_name, mount_path)
             get_instant_messaging(computer_name, mount_path, args.dpapi_masterkey_file)
             get_windows_docker(mount_path, computer_name)
+            get_gaming_platforms(mount_path, computer_name)
             get_ia_apps(mount_path, computer_name)
         elif platform == "macOS":
             mac_root = os.path.join(mount_path, 'root')
